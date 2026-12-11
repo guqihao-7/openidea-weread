@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>微信读书</title>
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <div class="brand">
+        <strong id="brand">微信读书</strong>
+        <span id="who" class="muted"></span>
+      </div>
+      <div class="actions">
+        <button id="font-down" type="button" title="减小字号">A-</button>
+        <button id="font-up" type="button" title="增大字号">A+</button>
+        <button id="paper" type="button">纸感</button>
+        <button id="disguise" type="button">伪装</button>
+        <button id="browser" type="button">浏览器</button>
+        <button id="logout" type="button" hidden>退出</button>
+      </div>
+    </header>
+    <p id="banner" class="banner" hidden></p>
+    <main id="main"></main>
+    <script src="./app.js"></script>
+  </body>
+</html>

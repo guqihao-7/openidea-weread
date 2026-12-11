@@ -1,0 +1,49 @@
+id = "guqihao.weread"
+name = "微信读书"
+version = "0.1.0"
+description = "在侧边栏扫码登录微信读书，打开书架并阅读。登录会话保存在本机。"
+authors = ["guqihao-7"]
+homepage = "https://github.com/guqihao-7/openidea-weread"
+license = "MIT"
+change-notes = "0.1.0 — 扫码登录、书架、章节阅读，以及在编辑器中打开当前章。"
+categories = ["tools"]
+icon = "icon.svg"
+engines.openidea = "^1.19"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:weread", "on-command:open", "on-command:open-site", "on-command:logout", "on-command:read-here"]
+
+[capabilities]
+required = ["storage", "net:weread.qq.com", "net:i.weread.qq.com"]
+
+[capabilities.reasons]
+storage = "在本机记住登录会话、阅读进度和字号。拒绝后每次重启都要重新扫码。"
+"net:weread.qq.com" = "向微信读书网页申请登录二维码、用户信息和章节正文。"
+"net:i.weread.qq.com" = "读取书架和章节目录。"
+
+[[contributes.views]]
+id = "weread"
+title = "微信读书"
+icon = "icon.svg"
+location = "right"
+web = "web/index.html"
+header = "none"
+
+[[contributes.commands]]
+id = "open"
+title = "微信读书: 打开"
+category = "微信读书"
+
+[[contributes.commands]]
+id = "open-site"
+title = "微信读书: 在浏览器中打开"
+category = "微信读书"
+
+[[contributes.commands]]
+id = "read-here"
+title = "微信读书: 在编辑器中打开当前章"
+category = "微信读书"
+
+[[contributes.commands]]
+id = "logout"
+title = "微信读书: 退出登录"
+category = "微信读书"
