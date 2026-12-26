@@ -805,6 +805,13 @@ body.indent .chapter-body p {
   gap: 8px;
 }
 
+.img-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
 .chapter-figure {
   margin: 1em 0;
   text-align: center;

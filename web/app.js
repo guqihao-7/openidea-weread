@@ -226,13 +226,19 @@ function populateFigure(figure, url, alt) {
   if (errMsg) {
     const box = el("div", "img-placeholder img-error-box");
     box.append(el("span", null, alt ? `${alt}（${errMsg}）` : errMsg));
+    const actions = el("div", "img-error-actions");
     const retry = el("button", null, "重试加载");
     retry.addEventListener("click", () => {
       imageErrorCache.delete(url);
       populateFigure(figure, url, alt);
       enqueueImageFetch(url, true);
     });
-    box.append(retry);
+    const openBrowser = el("button", null, "浏览器看原图");
+    openBrowser.addEventListener("click", () => {
+      post({ type: "open-external", bookId: state.bookId || "" });
+    });
+    actions.append(retry, openBrowser);
+    box.append(actions);
     figure.append(box);
     return;
   }

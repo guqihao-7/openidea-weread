@@ -806,6 +806,33 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
 
     let mut response = match host::fetch(&build_req(&url)) {
         Ok(res) => res,
+        Err(Error::Denied(cap)) => {
+            let host_name = url_host(&url).unwrap_or_default();
+            let friendly = if cap.starts_with("net.http:") {
+                format!(
+                    "图片重定向到非加密 HTTP 地址（{cap}），已被安全沙箱拦截，请点击「浏览器」查看原图"
+                )
+            } else if let Some(denied_host) = cap.strip_prefix("net:") {
+                if denied_host.eq_ignore_ascii_case(&host_name) {
+                    format!(
+                        "图片域名 {host_name} 未获网络权限（{cap}），请在 设置 › 插件 › 微信读书 中确认勾选并重载插件"
+                    )
+                } else {
+                    format!(
+                        "图片从 {host_name} 重定向到 {denied_host}，该目标域名未获网络权限（{cap}）"
+                    )
+                }
+            } else {
+                format!("图片加载被拒绝（{cap}），请在 设置 › 插件 › 微信读书 中检查权限")
+            };
+            return Ok(json!({
+                "type": "image-error",
+                "url": raw_url,
+                "message": friendly,
+                "needsPermission": true,
+                "deniedCapability": cap,
+            }));
+        }
         Err(err) => {
             let msg = err.to_string();
             let lower = msg.to_ascii_lowercase();
@@ -824,11 +851,7 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
                     }
                 }
             } else {
-                let denied = msg.contains("denied") || msg.contains("net:");
-                let host_name = url_host(&url).unwrap_or_default();
-                let friendly = if denied {
-                    format!("图片域名 {host_name} 未获网络权限，请在 设置 › 插件 › 微信读书 中允许")
-                } else if too_large {
+                let friendly = if too_large {
                     "图片超过 16 MB 宿主上限，请点击「浏览器」查看原图".into()
                 } else {
                     format!("图片加载失败：{msg}")
@@ -837,7 +860,6 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
                     "type": "image-error",
                     "url": raw_url,
                     "message": friendly,
-                    "needsPermission": denied,
                 }));
             }
         }
@@ -2083,5 +2105,31 @@ mod tests {
                 .unwrap()
                 .starts_with("data:image/jpeg;base64,")
         );
+    }
+
+    #[test]
+    fn fetch_image_reports_exact_denied_redirect_capability() {
+        let host = MockHost::install().with_capabilities(&["storage", "net:res.weread.qq.com"]);
+        host.on_fetch(|_request| Err(Error::Denied("net:cdn.other-host.example".into())));
+
+        let reply = message(
+            &mut Weread,
+            &host,
+            json!({"type": "fetch-image", "url": "https://res.weread.qq.com/wrepub/a.png"}),
+        );
+        assert_eq!(reply["type"], "image-error", "{reply}");
+        assert_eq!(reply["deniedCapability"], "net:cdn.other-host.example");
+        let text = reply["message"].as_str().unwrap();
+        assert!(text.contains("cdn.other-host.example"), "{text}");
+        assert!(text.contains("重定向"), "{text}");
+
+        host.on_fetch(|_request| Err(Error::Denied("net.http:res.weread.qq.com".into())));
+        let reply2 = message(
+            &mut Weread,
+            &host,
+            json!({"type": "fetch-image", "url": "https://res.weread.qq.com/wrepub/b.png"}),
+        );
+        assert_eq!(reply2["deniedCapability"], "net.http:res.weread.qq.com");
+        assert!(reply2["message"].as_str().unwrap().contains("HTTP"));
     }
 }
