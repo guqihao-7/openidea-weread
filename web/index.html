@@ -7,32 +7,39 @@
     <link rel="stylesheet" href="./app.css" />
   </head>
   <body>
-    <header class="bar">
-      <div class="brand-wrap">
-        <button id="brand" class="brand-btn" type="button" title="返回书架">微信读书</button>
-        <span id="who" class="muted"></span>
-      </div>
+    <header class="topbar">
+      <nav id="tabs" class="tabs" aria-label="主导航">
+        <button id="tab-shelf" class="tab active" type="button" data-tab="shelf">书架</button>
+        <button id="tab-store" class="tab" type="button" data-tab="store">书城</button>
+        <button id="tab-reader" class="tab" type="button" data-tab="reader" hidden>阅读</button>
+      </nav>
       <div class="actions">
-        <button id="settings-toggle" type="button" title="阅读设置">设置</button>
-        <button id="disguise" type="button" title="伪装模式 (Alt+D)">伪装</button>
+        <button id="settings-toggle" type="button" title="阅读与账号设置">设置</button>
         <button id="browser" type="button" title="在系统浏览器中打开">浏览器</button>
-        <button id="logout" type="button" hidden>退出</button>
       </div>
     </header>
 
-    <nav id="tabs" class="tabs" aria-label="主导航">
-      <button id="tab-shelf" class="tab active" type="button" data-tab="shelf">书架</button>
-      <button id="tab-store" class="tab" type="button" data-tab="store">书城</button>
-      <button id="tab-reader" class="tab" type="button" data-tab="reader" hidden>阅读</button>
-    </nav>
-
     <section id="settings-panel" class="settings-panel" hidden>
+      <div id="account-row" class="settings-row account-row" hidden>
+        <div class="account-meta">
+          <strong id="who"></strong>
+          <span id="session-badge" class="muted"></span>
+        </div>
+        <button id="logout" type="button">退出登录</button>
+      </div>
       <div class="settings-row">
         <span class="settings-label">字号</span>
         <div class="seg-group">
           <button id="font-down" type="button">A-</button>
           <span id="font-value" class="font-value">18px</span>
           <button id="font-up" type="button">A+</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <span class="settings-label">字体</span>
+        <div class="seg-group" id="font-family-group">
+          <button type="button" data-ff="serif">宋体</button>
+          <button type="button" data-ff="sans">黑体</button>
         </div>
       </div>
       <div class="settings-row">
@@ -53,20 +60,14 @@
         </div>
       </div>
       <div class="settings-row">
-        <span class="settings-label">排版</span>
+        <span class="settings-label">选项</span>
         <div class="seg-group">
           <button id="indent-toggle" type="button">首行缩进：开</button>
-        </div>
-      </div>
-      <div class="settings-row">
-        <span class="settings-label">伪装标题</span>
-        <div class="disguise-edit">
-          <input id="disguise-input" type="text" maxlength="40" placeholder="工作记录.docx" />
-          <button id="disguise-save" type="button">保存</button>
+          <button id="sync-toggle" type="button" title="切章时将阅读位置同步到微信读书云端">云端进度：开</button>
         </div>
       </div>
       <div class="settings-row settings-footer">
-        <button id="clear-cache" type="button">清理本地章节缓存</button>
+        <button id="clear-cache" type="button">清理本地缓存</button>
         <button id="settings-close" type="button">收起</button>
       </div>
     </section>

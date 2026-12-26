@@ -1,24 +1,39 @@
 const main = document.querySelector("#main");
 const banner = document.querySelector("#banner");
-const brand = document.querySelector("#brand");
 const who = document.querySelector("#who");
+const sessionBadge = document.querySelector("#session-badge");
+const accountRow = document.querySelector("#account-row");
 const tabsBar = document.querySelector("#tabs");
 const settingsPanel = document.querySelector("#settings-panel");
 const fontValue = document.querySelector("#font-value");
-const disguiseInput = document.querySelector("#disguise-input");
 const indentToggle = document.querySelector("#indent-toggle");
+const syncToggle = document.querySelector("#sync-toggle");
 
 const LINE_HEIGHTS = { compact: "1.6", normal: "1.9", loose: "2.2" };
+
+const STORE_CATEGORIES = [
+  { id: "rising", title: "飙升榜" },
+  { id: "newbook", title: "新书榜" },
+  { id: "general_novel_rising", title: "小说榜" },
+  { id: "all", title: "总榜" },
+  { id: "newrating_publish", title: "神作榜" },
+  { id: "700000", title: "计算机" },
+  { id: "200000", title: "历史" },
+  { id: "300000", title: "文学" },
+  { id: "800000", title: "心理" },
+  { id: "1100000", title: "经济理财" },
+  { id: "1000000", title: "个人成长" },
+];
 
 const state = {
   prefs: {
     fontSize: 18,
+    fontFamily: "serif",
     lineHeight: "normal",
     theme: "auto",
     paper: false,
     indent: true,
-    disguise: false,
-    disguiseTitle: "工作记录.docx",
+    syncProgress: true,
     shelfGroup: "all",
     shelfSort: "recent",
   },
@@ -37,6 +52,9 @@ const state = {
   shelfSearch: "",
   collapsedGroups: new Set(),
   // Bookstore state
+  storeMode: "category", // "category" | "search"
+  storeCategory: "rising",
+  categoryCache: new Map(), // categoryId -> StoreBook[]
   storeQuery: "",
   storeBooks: [],
   storeTotal: 0,
@@ -54,8 +72,12 @@ const state = {
   tocOpen: false,
   tocFilter: "",
   notesOpen: false,
+  notesSubTab: "mine", // "mine" | "chapter"
   notesLoading: false,
   notesList: [],
+  thoughtsLoading: false,
+  thoughtsList: [],
+  thoughtsUid: 0,
   findOpen: false,
   findQuery: "",
   findHits: [],
@@ -64,8 +86,17 @@ const state = {
 
 let pollGeneration = 0;
 let nextReqId = 1;
-let pendingReqs = { shelf: 0, book: 0, chapter: 0, notes: 0, search: 0 };
+const pendingReqs = {
+  shelf: 0,
+  book: 0,
+  chapter: 0,
+  notes: 0,
+  thoughts: 0,
+  search: 0,
+  category: 0,
+};
 let scrollTimer = 0;
+let prefetchTimer = 0;
 
 function post(message, trackKey) {
   const reqId = nextReqId++;
@@ -91,41 +122,151 @@ function el(tag, className, text) {
   return node;
 }
 
-function currentChapterObj() {
-  return state.chapters.find((c) => c.uid === state.chapterUid) || { uid: state.chapterUid, title: "本章" };
+/* ==================== Shared Image Proxy & Cache ==================== */
+
+const imageDataCache = new Map(); // url -> dataUrl
+const imageErrorCache = new Map(); // url -> message
+const imageQueue = [];
+const imagePending = new Set();
+let imageActiveCount = 0;
+const MAX_CONCURRENT_IMAGES = 3;
+
+function enqueueImageFetch(url, force = false) {
+  if (!url) return;
+  if (!force && (imageDataCache.has(url) || imagePending.has(url))) return;
+  if (force) {
+    imageDataCache.delete(url);
+    imageErrorCache.delete(url);
+  }
+  imagePending.add(url);
+  imageQueue.push(url);
+  drainImageQueue();
 }
+
+function drainImageQueue() {
+  while (imageActiveCount < MAX_CONCURRENT_IMAGES && imageQueue.length > 0) {
+    const url = imageQueue.shift();
+    if (!url) continue;
+    imageActiveCount += 1;
+    post({ type: "fetch-image", url });
+  }
+}
+
+function populateCover(box, url, title, rank) {
+  box.replaceChildren();
+  const cached = url ? imageDataCache.get(url) : null;
+  if (cached) {
+    const img = document.createElement("img");
+    img.src = cached;
+    img.alt = title || "封面";
+    box.append(img);
+  } else {
+    box.append(document.createTextNode((title || "书").trim().slice(0, 1)));
+    if (url && !imageErrorCache.has(url)) {
+      enqueueImageFetch(url);
+    }
+  }
+  if (rank && rank > 0) {
+    box.append(el("span", rank <= 3 ? "rank-tag top" : "rank-tag", String(rank)));
+  }
+}
+
+function populateFigure(figure, url, alt) {
+  figure.replaceChildren();
+  const cached = imageDataCache.get(url);
+  if (cached) {
+    const img = document.createElement("img");
+    img.className = "chapter-img";
+    img.src = cached;
+    img.alt = alt || "插图";
+    img.title = "点击放大查看";
+    img.addEventListener("click", () => openImageLightbox(cached, alt || ""));
+    figure.append(img);
+    if (alt) figure.append(el("figcaption", "chapter-caption", alt));
+    return;
+  }
+
+  const errMsg = imageErrorCache.get(url);
+  if (errMsg) {
+    const box = el("div", "img-placeholder img-error-box");
+    box.append(el("span", null, alt ? `${alt}（${errMsg}）` : errMsg));
+    const retry = el("button", null, "重试加载");
+    retry.addEventListener("click", () => {
+      imageErrorCache.delete(url);
+      populateFigure(figure, url, alt);
+      enqueueImageFetch(url, true);
+    });
+    box.append(retry);
+    figure.append(box);
+    return;
+  }
+
+  figure.append(el("div", "img-placeholder", alt ? `正在加载插图：${alt}…` : "正在加载插图…"));
+  enqueueImageFetch(url);
+}
+
+function refreshImagesForUrl(url) {
+  for (const figure of document.querySelectorAll("figure.chapter-figure")) {
+    if (figure.dataset.imgSrc === url) {
+      populateFigure(figure, url, figure.dataset.imgAlt || "");
+    }
+  }
+  for (const cover of document.querySelectorAll(".book-cover")) {
+    if (cover.dataset.coverUrl === url) {
+      const rank = Number(cover.dataset.rank || 0) || null;
+      populateCover(cover, url, cover.dataset.title || "", rank);
+    }
+  }
+}
+
+function openImageLightbox(dataUrl, caption) {
+  closeImageLightbox();
+  const overlay = el("div", "lightbox");
+  overlay.id = "image-lightbox";
+  const closeBtn = el("button", "lightbox-close", "关闭 ×");
+  closeBtn.addEventListener("click", closeImageLightbox);
+  const img = document.createElement("img");
+  img.className = "lightbox-img";
+  img.src = dataUrl;
+  img.alt = caption || "插图";
+  img.addEventListener("click", (event) => {
+    event.stopPropagation();
+    img.classList.toggle("zoomed");
+  });
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) closeImageLightbox();
+  });
+  overlay.append(closeBtn, img);
+  if (caption) overlay.append(el("p", "lightbox-caption", caption));
+  document.body.append(overlay);
+}
+
+function closeImageLightbox() {
+  document.querySelector("#image-lightbox")?.remove();
+}
+
+/* ==================== Preferences & Chrome ==================== */
 
 function applyPrefs() {
   const p = state.prefs;
   document.documentElement.style.setProperty("--read-size", `${p.fontSize}px`);
   document.documentElement.style.setProperty("--read-lh", LINE_HEIGHTS[p.lineHeight] || "1.9");
   document.body.dataset.theme = p.theme || "auto";
+  document.body.dataset.font = p.fontFamily || "serif";
   document.body.classList.toggle("indent", p.indent !== false);
-  document.body.classList.toggle("disguise", !!p.disguise);
 
-  brand.textContent = p.disguise ? p.disguiseTitle : "微信读书";
-  document.querySelector("#disguise").textContent = p.disguise ? "还原" : "伪装";
   fontValue.textContent = `${p.fontSize}px`;
   indentToggle.textContent = `首行缩进：${p.indent !== false ? "开" : "关"}`;
-  if (document.activeElement !== disguiseInput) {
-    disguiseInput.value = p.disguiseTitle || "工作记录.docx";
-  }
+  syncToggle.textContent = `云端进度：${p.syncProgress !== false ? "开" : "关"}`;
 
+  for (const btn of document.querySelectorAll("#font-family-group button")) {
+    btn.classList.toggle("active-chip", btn.dataset.ff === (p.fontFamily || "serif"));
+  }
   for (const btn of document.querySelectorAll("#theme-group button")) {
     btn.classList.toggle("active-chip", btn.dataset.theme === (p.theme || "auto"));
   }
   for (const btn of document.querySelectorAll("#lh-group button")) {
     btn.classList.toggle("active-chip", btn.dataset.lh === (p.lineHeight || "normal"));
-  }
-
-  // Properly update or restore reader titles when toggling disguise on/off.
-  const navTitle = document.querySelector(".reader-book-title");
-  if (navTitle) {
-    navTitle.textContent = p.disguise ? p.disguiseTitle : state.bookTitle || "微信读书";
-  }
-  const chTitle = document.querySelector(".chapter-title");
-  if (chTitle) {
-    chTitle.textContent = p.disguise ? p.disguiseTitle : currentChapterObj().title;
   }
 }
 
@@ -133,36 +274,45 @@ function savePrefs() {
   post({
     type: "save-prefs",
     fontSize: state.prefs.fontSize,
+    fontFamily: state.prefs.fontFamily,
     lineHeight: state.prefs.lineHeight,
     theme: state.prefs.theme,
     indent: state.prefs.indent,
-    disguise: state.prefs.disguise,
-    disguiseTitle: state.prefs.disguiseTitle,
+    syncProgress: state.prefs.syncProgress,
     shelfGroup: state.prefs.shelfGroup,
     shelfSort: state.prefs.shelfSort,
   });
 }
 
-function syncTabs() {
+function syncChrome() {
   const readerTab = document.querySelector("#tab-reader");
   readerTab.hidden = !state.bookId;
   for (const btn of tabsBar.querySelectorAll(".tab")) {
     btn.classList.toggle("active", btn.dataset.tab === state.activeTab);
   }
-  document.querySelector("#logout").hidden = !state.loggedIn;
+  accountRow.hidden = !state.loggedIn;
+  if (state.loggedIn) {
+    who.textContent = state.name || "已登录";
+    sessionBadge.textContent = state.hasRefreshToken
+      ? "会话支持自动续期"
+      : "仅短期会话（导入含 wr_rt 的 Cookie 可自动续期）";
+  }
 }
 
 function switchTab(tab) {
   state.activeTab = tab;
-  syncTabs();
+  syncChrome();
   if (tab === "store") {
     renderStore();
+    if (state.storeMode === "category" && !state.categoryCache.has(state.storeCategory) && !state.storeLoading) {
+      loadStoreCategory(state.storeCategory);
+    }
   } else if (tab === "reader" && state.bookId) {
     if (state.chapterData) renderChapter(state.chapterData, false);
     else openBook({ id: state.bookId, title: state.bookTitle, author: state.author });
   } else {
     state.activeTab = "shelf";
-    syncTabs();
+    syncChrome();
     if (!state.loggedIn) {
       renderLogin();
     } else if (state.books.length > 0) {
@@ -272,7 +422,7 @@ function renderLogin() {
   }
 
   main.append(box);
-  syncTabs();
+  syncChrome();
 }
 
 function renderOtp(hint) {
@@ -313,9 +463,7 @@ function sortBooks(list) {
 
 function buildBookBuckets(books) {
   const mode = state.prefs.shelfGroup || "all";
-  if (mode === "all") {
-    return [{ key: "all", name: "", books }];
-  }
+  if (mode === "all") return [{ key: "all", name: "", books }];
   if (mode === "status") {
     const reading = [];
     const unread = [];
@@ -331,7 +479,6 @@ function buildBookBuckets(books) {
       { key: "st-done", name: `已读完（${done.length}）`, books: done },
     ].filter((g) => g.books.length > 0);
   }
-  // mode === "archive"
   const byId = new Map(books.map((b) => [b.id, b]));
   const assigned = new Set();
   const buckets = [];
@@ -354,17 +501,20 @@ function buildBookBuckets(books) {
   }
   const ungrouped = books.filter((b) => !assigned.has(b.id));
   if (ungrouped.length > 0) {
-    buckets.push({
-      key: "arc-other",
-      name: `未分组（${ungrouped.length}）`,
-      books: ungrouped,
-    });
+    buckets.push({ key: "arc-other", name: `未分组（${ungrouped.length}）`, books: ungrouped });
   }
   return buckets;
 }
 
 function renderBookCard(book) {
   const card = el("div", "book-card clickable");
+
+  const cover = el("div", "book-cover");
+  if (book.cover) cover.dataset.coverUrl = book.cover;
+  cover.dataset.title = book.title || "";
+  populateCover(cover, book.cover, book.title, null);
+
+  const info = el("div", "book-info");
   const head = el("div", "book-head");
   const title = el("div", "book-title", book.title);
   const notesBtn = el("button", null, "笔记");
@@ -385,14 +535,15 @@ function renderBookCard(book) {
     meta.append(el("span", null, "未开始"));
   }
 
-  card.append(head, meta);
+  info.append(head, meta);
   if (book.progress != null && book.progress > 0) {
     const track = el("div", "progress-track");
     const fill = el("div", "progress-fill");
     fill.style.width = `${Math.min(100, book.progress)}%`;
     track.append(fill);
-    card.append(track);
+    info.append(track);
   }
+  card.append(cover, info);
   card.addEventListener("click", () => openBook(book));
   return card;
 }
@@ -402,7 +553,6 @@ function renderShelf() {
   main.replaceChildren();
   const wrap = el("section", "shelf-wrap");
 
-  // Resume card from last reading session or cloud lastReadBookId
   const resumeSource =
     (state.lastReading && state.lastReading.bookId
       ? {
@@ -422,13 +572,8 @@ function renderShelf() {
   if (resumeSource) {
     const resume = el("div", "resume-card");
     const info = el("div", "resume-info");
-    info.append(
-      el("span", "muted", "上次阅读"),
-      el("strong", null, resumeSource.title)
-    );
-    if (resumeSource.chapterTitle) {
-      info.append(el("span", "muted", resumeSource.chapterTitle));
-    }
+    info.append(el("span", "muted", "上次阅读"), el("strong", null, resumeSource.title));
+    if (resumeSource.chapterTitle) info.append(el("span", "muted", resumeSource.chapterTitle));
     const go = el("button", "primary", "继续阅读");
     go.addEventListener("click", () =>
       openBook({ id: resumeSource.id, title: resumeSource.title, author: resumeSource.author })
@@ -437,11 +582,10 @@ function renderShelf() {
     wrap.append(resume);
   }
 
-  // Search + refresh toolbar
   const toolbar = el("div", "toolbar-row");
   const search = document.createElement("input");
   search.type = "search";
-  search.placeholder = `筛选书架（共 ${state.books.length} 本，支持书名/作者）`;
+  search.placeholder = `筛选书架（${state.books.length} 本，按书名/作者）`;
   search.value = state.shelfSearch;
   const refresh = el("button", null, "刷新");
   refresh.addEventListener("click", () => {
@@ -451,7 +595,6 @@ function renderShelf() {
   toolbar.append(search, refresh);
   wrap.append(toolbar);
 
-  // Group + sort bar
   const filterRow = el("div", "filter-row");
   const groupChips = el("div", "chip-row");
   for (const [key, label] of [
@@ -495,17 +638,15 @@ function renderShelf() {
     listWrap.replaceChildren();
     const q = state.shelfSearch.trim().toLowerCase();
     const filtered = sortBooks(
-      q
-        ? state.books.filter((b) => `${b.title} ${b.author}`.toLowerCase().includes(q))
-        : state.books
+      q ? state.books.filter((b) => `${b.title} ${b.author}`.toLowerCase().includes(q)) : state.books
     );
     if (filtered.length === 0) {
       const empty = el("div", "empty-card");
       empty.append(
-        el("p", "muted", state.books.length ? "没有匹配的书籍，试试其他关键词。" : "书架目前是空的，可以去「书城」搜书加入书架。")
+        el("p", "muted", state.books.length ? "没有匹配的书籍，试试其他关键词。" : "书架目前是空的，可以去「书城」逛榜单或搜书。")
       );
       if (!state.books.length) {
-        const goStore = el("button", "primary", "去书城找书");
+        const goStore = el("button", "primary", "去书城发现好书");
         goStore.addEventListener("click", () => switchTab("store"));
         empty.append(goStore);
       }
@@ -533,9 +674,7 @@ function renderShelf() {
       }
       if (!collapsed) {
         const groupList = el("div", "book-list");
-        for (const book of bucket.books) {
-          groupList.append(renderBookCard(book));
-        }
+        for (const book of bucket.books) groupList.append(renderBookCard(book));
         block.append(groupList);
       }
       listWrap.append(block);
@@ -557,10 +696,25 @@ function renderShelf() {
   wrap.append(listWrap);
   main.append(wrap);
   drawList();
-  syncTabs();
+  syncChrome();
 }
 
-/* ==================== Bookstore View ==================== */
+/* ==================== Bookstore View (Rankings + Search) ==================== */
+
+function loadStoreCategory(categoryId, force = false) {
+  state.storeMode = "category";
+  state.storeCategory = categoryId;
+  if (!force && state.categoryCache.has(categoryId)) {
+    state.storeBooks = state.categoryCache.get(categoryId);
+    state.storeLoading = false;
+    renderStore();
+    return;
+  }
+  state.storeLoading = true;
+  state.storeBooks = [];
+  renderStore();
+  post({ type: "category-books", categoryId }, "category");
+}
 
 function renderStore() {
   if (state.activeTab !== "store") return;
@@ -575,7 +729,12 @@ function renderStore() {
   const searchBtn = el("button", "primary", "搜索");
   const runSearch = () => {
     const kw = input.value.trim();
-    if (!kw) return;
+    if (!kw) {
+      state.storeQuery = "";
+      loadStoreCategory(state.storeCategory);
+      return;
+    }
+    state.storeMode = "search";
     state.storeQuery = kw;
     state.storeBooks = [];
     state.storeNextMaxIdx = 0;
@@ -587,37 +746,82 @@ function renderStore() {
   searchBtn.addEventListener("click", runSearch);
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") runSearch();
+    if (event.key === "Escape" && input.value) {
+      input.value = "";
+      state.storeQuery = "";
+      loadStoreCategory(state.storeCategory);
+    }
   });
   toolbar.append(input, searchBtn);
+  if (state.storeMode === "search") {
+    const backRank = el("button", null, "看榜单");
+    backRank.addEventListener("click", () => {
+      state.storeQuery = "";
+      loadStoreCategory(state.storeCategory);
+    });
+    toolbar.append(backRank);
+  }
   wrap.append(toolbar);
 
-  if (state.storeLoading && state.storeBooks.length === 0) {
-    wrap.append(el("p", "muted", "正在搜索书城…"));
-    main.append(wrap);
-    return;
+  // Category & ranking chips
+  const chips = el("div", "store-chips");
+  for (const cat of STORE_CATEGORIES) {
+    const active = state.storeMode === "category" && state.storeCategory === cat.id;
+    const chip = el("button", active ? "active-chip" : "", cat.title);
+    chip.addEventListener("click", () => {
+      state.storeQuery = "";
+      loadStoreCategory(cat.id);
+    });
+    chips.append(chip);
   }
+  wrap.append(chips);
 
-  if (!state.storeQuery) {
-    wrap.append(
-      el("p", "muted", "输入书名或作者搜索微信读书全库（未登录也可浏览；登录后可直接加入书架并阅读）。")
-    );
+  if (state.storeLoading && state.storeBooks.length === 0) {
+    wrap.append(el("p", "muted", state.storeMode === "search" ? "正在搜索书城…" : "正在加载榜单…"));
     main.append(wrap);
     return;
   }
 
   if (state.storeBooks.length === 0) {
-    wrap.append(el("p", "muted", `没有找到与“${state.storeQuery}”相关的图书。`));
+    const empty = el("div", "empty-card");
+    empty.append(
+      el(
+        "p",
+        "muted",
+        state.storeMode === "search"
+          ? `没有找到与“${state.storeQuery}”相关的图书。`
+          : "榜单暂未加载出结果，可点击重试或直接输入书名搜索。"
+      )
+    );
+    if (state.storeMode === "category") {
+      const retry = el("button", null, "重试加载榜单");
+      retry.addEventListener("click", () => loadStoreCategory(state.storeCategory, true));
+      empty.append(retry);
+    }
+    wrap.append(empty);
     main.append(wrap);
     return;
   }
 
-  wrap.append(el("span", "muted", `找到约 ${state.storeTotal} 条结果，已显示 ${state.storeBooks.length} 本`));
+  if (state.storeMode === "search") {
+    wrap.append(el("span", "muted", `找到约 ${state.storeTotal} 条结果，已显示 ${state.storeBooks.length} 本`));
+  }
+
   const shelfIds = new Set(state.books.map((b) => b.id));
   const list = el("div", "book-list");
 
   for (const book of state.storeBooks) {
     const card = el("div", "book-card");
-    card.append(el("div", "book-title", book.title));
+
+    const cover = el("div", "book-cover");
+    if (book.cover) cover.dataset.coverUrl = book.cover;
+    cover.dataset.title = book.title || "";
+    const rankNum = state.storeMode === "category" ? book.rank || null : null;
+    if (rankNum) cover.dataset.rank = String(rankNum);
+    populateCover(cover, book.cover, book.title, rankNum);
+
+    const info = el("div", "book-info");
+    info.append(el("div", "book-title", book.title));
     const meta = el("div", "book-meta");
     if (book.author) meta.append(el("span", null, book.author));
     if (book.category) meta.append(el("span", "badge", book.category));
@@ -628,15 +832,16 @@ function renderStore() {
     if (book.readingCount) {
       meta.append(el("span", null, `${book.readingCount.toLocaleString()} 人在读`));
     }
-    card.append(meta);
+    info.append(meta);
     if (book.intro) {
       const intro = el("p", "store-intro", book.intro);
       intro.title = "点击展开/收起简介";
       intro.addEventListener("click", () => intro.classList.toggle("expanded"));
-      card.append(intro);
+      info.append(intro);
     }
+
     const actions = el("div", "row-actions");
-    const readBtn = el("button", "primary", "开始阅读");
+    const readBtn = el("button", "primary", "阅读");
     readBtn.addEventListener("click", () => {
       if (!state.loggedIn) {
         showBanner("请先在「书架」登录微信读书后再阅读正文", true);
@@ -647,7 +852,7 @@ function renderStore() {
     });
 
     const inShelf = shelfIds.has(book.id);
-    const addBtn = el("button", null, inShelf ? "✓ 已在书架" : "+ 加入书架");
+    const addBtn = el("button", null, inShelf ? "✓ 已在书架" : "+ 书架");
     addBtn.disabled = inShelf;
     addBtn.addEventListener("click", () => {
       if (!state.loggedIn) {
@@ -664,12 +869,13 @@ function renderStore() {
     webBtn.addEventListener("click", () => post({ type: "open-external", bookId: book.id }));
 
     actions.append(readBtn, addBtn, webBtn);
-    card.append(actions);
+    info.append(actions);
+    card.append(cover, info);
     list.append(card);
   }
   wrap.append(list);
 
-  if (state.storeHasMore) {
+  if (state.storeMode === "search" && state.storeHasMore) {
     const more = el("button", null, state.storeLoading ? "加载中…" : "加载更多");
     more.disabled = state.storeLoading;
     more.addEventListener("click", () => {
@@ -682,7 +888,7 @@ function renderStore() {
   }
 
   main.append(wrap);
-  syncTabs();
+  syncChrome();
 }
 
 /* ==================== Reader View ==================== */
@@ -698,8 +904,10 @@ function openBook(book) {
   state.tocOpen = false;
   state.notesOpen = false;
   state.findOpen = false;
+  state.thoughtsList = [];
+  state.thoughtsUid = 0;
   state.activeTab = "reader";
-  syncTabs();
+  syncChrome();
   showBanner("");
   main.replaceChildren(el("p", "muted", `正在打开《${state.bookTitle}》目录…`));
   post({ type: "book", bookId: book.id }, "book");
@@ -710,10 +918,11 @@ function openBookNotesDirectly(book) {
   state.bookTitle = book.title || "微信读书";
   state.author = book.author || "";
   state.notesOpen = true;
+  state.notesSubTab = "mine";
   state.notesLoading = true;
   state.notesList = [];
   state.activeTab = "reader";
-  syncTabs();
+  syncChrome();
   showBanner("");
   main.replaceChildren(el("p", "muted", `正在读取《${state.bookTitle}》的划线与想法…`));
   post({ type: "book", bookId: book.id }, "book");
@@ -721,7 +930,9 @@ function openBookNotesDirectly(book) {
 }
 
 function loadChapter(uid, force = false) {
-  const ch = state.chapters.find((c) => c.uid === uid) || { uid, title: "" };
+  window.clearTimeout(prefetchTimer);
+  const idx = state.chapters.findIndex((c) => c.uid === uid);
+  const ch = state.chapters[idx] || { uid, title: "", idx: idx >= 0 ? idx + 1 : 0 };
   state.chapterUid = uid;
   state.tocOpen = false;
   state.findHits = [];
@@ -733,6 +944,7 @@ function loadChapter(uid, force = false) {
       type: "chapter",
       bookId: state.bookId,
       chapterUid: uid,
+      chapterIdx: ch.idx || (idx >= 0 ? idx + 1 : 0),
       bookTitle: state.bookTitle,
       author: state.author,
       title: ch.title,
@@ -748,11 +960,43 @@ function goChapter(index) {
   loadChapter(chapter.uid);
 }
 
+function scheduleNextChapterPrefetch() {
+  window.clearTimeout(prefetchTimer);
+  const idx = state.chapters.findIndex((c) => c.uid === state.chapterUid);
+  const nextCh = idx >= 0 ? state.chapters[idx + 1] : null;
+  if (!nextCh || !state.bookId) return;
+  const bookId = state.bookId;
+  const nextUid = nextCh.uid;
+  prefetchTimer = window.setTimeout(() => {
+    if (state.bookId === bookId && state.activeTab === "reader") {
+      post({ type: "prefetch-chapter", bookId, chapterUid: nextUid });
+    }
+  }, 600);
+}
+
+function countChapterWords(message) {
+  const blocks = Array.isArray(message.blocks) ? message.blocks : [];
+  if (blocks.length > 0) {
+    return blocks
+      .filter((b) => b.kind !== "image")
+      .reduce((acc, b) => acc + (b.text || "").replace(/\s+/g, "").length, 0);
+  }
+  return (message.paragraphs || []).reduce((acc, p) => acc + p.replace(/\s+/g, "").length, 0);
+}
+
+function updateScrollProgressLine() {
+  const bar = document.querySelector("#scroll-progress-bar");
+  if (!bar) return;
+  const maxScroll = main.scrollHeight - main.clientHeight;
+  const pct = maxScroll > 0 ? Math.min(100, Math.max(0, (main.scrollTop / maxScroll) * 100)) : 100;
+  bar.style.width = `${pct.toFixed(1)}%`;
+}
+
 function renderChapter(message, restoreScroll = true) {
   state.chapterData = message;
   state.chapterUid = message.chapterUid;
   state.activeTab = "reader";
-  syncTabs();
+  syncChrome();
 
   const chapters = state.chapters;
   const index = chapters.findIndex((c) => c.uid === message.chapterUid);
@@ -761,35 +1005,23 @@ function renderChapter(message, restoreScroll = true) {
   main.replaceChildren();
   const wrap = el("article", "reader");
 
-  // Sticky top reader toolbar (with Back to Shelf button!)
+  // Single compact sticky reader toolbar
   const nav = el("div", "reader-nav");
-  const navTop = el("div", "reader-nav-top");
-  const backBtn = el("button", null, "← 书架");
-  backBtn.addEventListener("click", () => switchTab("shelf"));
-  const bookTitleEl = el(
-    "span",
-    "reader-book-title",
-    state.prefs.disguise ? state.prefs.disguiseTitle : state.bookTitle
-  );
-  navTop.append(backBtn, bookTitleEl);
-
-  const navTools = el("div", "reader-nav-tools");
-  const leftTools = el("div", "row-actions");
-  const prev = el("button", null, "上一章");
-  const next = el("button", null, "下一章");
-  prev.disabled = index <= 0;
-  next.disabled = index < 0 || index >= chapters.length - 1;
-  prev.addEventListener("click", () => goChapter(index - 1));
-  next.addEventListener("click", () => goChapter(index + 1));
-  leftTools.append(prev, next);
-
-  const rightTools = el("div", "row-actions");
+  const navLeft = el("div", "reader-nav-left");
   const tocBtn = el("button", state.tocOpen ? "active-chip" : "", "目录");
   tocBtn.addEventListener("click", () => {
     state.tocOpen = !state.tocOpen;
     if (state.tocOpen) state.notesOpen = false;
     renderChapter(state.chapterData, false);
   });
+  const counter = el(
+    "span",
+    "chapter-counter",
+    chapters.length > 0 && index >= 0 ? `${index + 1} / ${chapters.length}` : ""
+  );
+  navLeft.append(tocBtn, counter);
+
+  const navRight = el("div", "reader-nav-right");
   const findBtn = el("button", state.findOpen ? "active-chip" : "", "搜索");
   findBtn.title = "章内搜索 (Ctrl+F)";
   findBtn.addEventListener("click", () => {
@@ -798,12 +1030,17 @@ function renderChapter(message, restoreScroll = true) {
     if (state.findOpen) document.querySelector("#chapter-find-input")?.focus();
   });
   const notesBtn = el("button", state.notesOpen ? "active-chip" : "", "笔记");
+  notesBtn.title = "查看我的划线笔记与本章书友想法";
   notesBtn.addEventListener("click", () => {
     state.notesOpen = !state.notesOpen;
     if (state.notesOpen) {
       state.tocOpen = false;
-      state.notesLoading = true;
-      post({ type: "notes", bookId: state.bookId }, "notes");
+      if (state.notesSubTab === "mine") {
+        state.notesLoading = true;
+        post({ type: "notes", bookId: state.bookId }, "notes");
+      } else {
+        loadChapterThoughts();
+      }
     }
     renderChapter(state.chapterData, false);
   });
@@ -819,41 +1056,20 @@ function renderChapter(message, restoreScroll = true) {
       title: chapter.title,
     });
   });
+  const prev = el("button", null, "‹");
+  prev.title = "上一章 (←)";
+  prev.disabled = index <= 0;
+  prev.addEventListener("click", () => goChapter(index - 1));
+  const next = el("button", null, "›");
+  next.title = "下一章 (→)";
+  next.disabled = index < 0 || index >= chapters.length - 1;
+  next.addEventListener("click", () => goChapter(index + 1));
 
-  rightTools.append(tocBtn, findBtn, notesBtn, editorBtn);
-  navTools.append(leftTools, rightTools);
-  nav.append(navTop, navTools);
+  navRight.append(findBtn, notesBtn, editorBtn, prev, next);
+  const progressBar = el("div", "scroll-progress-bar");
+  progressBar.id = "scroll-progress-bar";
+  nav.append(navLeft, navRight, progressBar);
   wrap.append(nav);
-
-  // Meta bar: chapter progress + cache indicator + cloud progress sync offer
-  const metaBar = el("div", "reader-meta-bar");
-  const metaLeft = el(
-    "span",
-    null,
-    chapters.length > 0 && index >= 0 ? `第 ${index + 1} / ${chapters.length} 章` : "阅读中"
-  );
-  const metaRight = el("div", "row-actions");
-  if (message.fromCache) {
-    const reloadBtn = el("button", null, "已缓存 · 刷新");
-    reloadBtn.addEventListener("click", () => loadChapter(chapter.uid, true));
-    metaRight.append(reloadBtn);
-  }
-  if (state.cloudChapterUid && state.cloudChapterUid !== message.chapterUid) {
-    const cloudCh = chapters.find((c) => c.uid === state.cloudChapterUid);
-    const syncBtn = el(
-      "button",
-      "active-chip",
-      `同步云端进度：${cloudCh ? cloudCh.title.slice(0, 14) : "跳转"}`
-    );
-    syncBtn.addEventListener("click", () => {
-      const target = state.cloudChapterUid;
-      state.cloudChapterUid = 0;
-      loadChapter(target);
-    });
-    metaRight.append(syncBtn);
-  }
-  metaBar.append(metaLeft, metaRight);
-  wrap.append(metaBar);
 
   // In-chapter find bar
   if (state.findOpen) {
@@ -906,20 +1122,44 @@ function renderChapter(message, restoreScroll = true) {
     wrap.append(findBar);
   }
 
-  // TOC Panel
-  if (state.tocOpen) {
-    wrap.append(buildTocPanel());
-  }
+  if (state.tocOpen) wrap.append(buildTocPanel());
+  if (state.notesOpen) wrap.append(buildNotesPanel());
 
-  // Notes Panel
-  if (state.notesOpen) {
-    wrap.append(buildNotesPanel());
-  }
+  // Clean book subtitle + chapter title + word count / reading time
+  const subhead = el("div", "reader-subhead");
+  subhead.append(el("span", "reader-book-label", state.bookTitle));
+  subhead.append(el("h1", "chapter-title", chapter.title));
 
-  // Chapter Heading
-  wrap.append(
-    el("h1", "chapter-title", state.prefs.disguise ? state.prefs.disguiseTitle : chapter.title)
+  const words = countChapterWords(message);
+  const statsRow = el("div", "reader-stats-row");
+  const mins = Math.max(1, Math.round(words / 450));
+  statsRow.append(
+    el("span", "muted", words > 0 ? `约 ${words.toLocaleString()} 字 · 约 ${mins} 分钟` : "")
   );
+
+  const pills = el("div", "row-actions");
+  if (message.fromCache) {
+    const reloadBtn = el("button", null, "已缓存 · 刷新");
+    reloadBtn.addEventListener("click", () => loadChapter(chapter.uid, true));
+    pills.append(reloadBtn);
+  }
+  if (state.cloudChapterUid && state.cloudChapterUid !== message.chapterUid) {
+    const cloudCh = chapters.find((c) => c.uid === state.cloudChapterUid);
+    const syncBtn = el(
+      "button",
+      "active-chip",
+      `同步云端进度：${cloudCh ? cloudCh.title.slice(0, 14) : "跳转"}`
+    );
+    syncBtn.addEventListener("click", () => {
+      const target = state.cloudChapterUid;
+      state.cloudChapterUid = 0;
+      loadChapter(target);
+    });
+    pills.append(syncBtn);
+  }
+  if (pills.childNodes.length > 0) statsRow.append(pills);
+  subhead.append(statsRow);
+  wrap.append(subhead);
 
   // Chapter Content
   const hasBlocks = Array.isArray(message.blocks) && message.blocks.length > 0;
@@ -932,7 +1172,7 @@ function renderChapter(message, restoreScroll = true) {
       el(
         "p",
         "muted",
-        "可能原因：本章为付费/试读章节、特殊加密排版，或会话已需要刷新。你可以重试加载，或在浏览器中阅读原版。"
+        "可能原因：本章为付费/试读章节、特殊加密排版，或会话需要刷新。你可以重试加载，或在浏览器中阅读原版。"
       )
     );
     const row = el("div", "row-actions");
@@ -960,7 +1200,7 @@ function renderChapter(message, restoreScroll = true) {
     wrap.append(el("p", "muted", "这一章特别长，末尾部分已被截断，可点击「浏览器」阅读完整内容。"));
   }
 
-  // Bottom navigation bar
+  // Bottom chapter navigation bar
   const footer = el("div", "reader-footer");
   const bPrev = el("button", null, "← 上一章");
   const bToc = el("button", null, "目录");
@@ -994,108 +1234,10 @@ function renderChapter(message, restoreScroll = true) {
       } else {
         main.scrollTop = 0;
       }
+      updateScrollProgressLine();
     });
-  }
-}
-
-const imageDataCache = new Map(); // url -> dataUrl
-const imageErrorCache = new Map(); // url -> message
-const imageQueue = [];
-const imagePending = new Set();
-let imageActiveCount = 0;
-const MAX_CONCURRENT_IMAGES = 2;
-
-function enqueueImageFetch(url, force = false) {
-  if (!url) return;
-  if (!force && (imageDataCache.has(url) || imagePending.has(url))) return;
-  if (force) {
-    imageDataCache.delete(url);
-    imageErrorCache.delete(url);
-  }
-  imagePending.add(url);
-  imageQueue.push(url);
-  drainImageQueue();
-}
-
-function drainImageQueue() {
-  while (imageActiveCount < MAX_CONCURRENT_IMAGES && imageQueue.length > 0) {
-    const url = imageQueue.shift();
-    if (!url) continue;
-    imageActiveCount += 1;
-    post({ type: "fetch-image", url });
-  }
-}
-
-function openImageLightbox(dataUrl, caption) {
-  closeImageLightbox();
-  const overlay = el("div", "lightbox");
-  overlay.id = "image-lightbox";
-  const closeBtn = el("button", "lightbox-close", "关闭 ×");
-  closeBtn.addEventListener("click", closeImageLightbox);
-  const img = document.createElement("img");
-  img.className = "lightbox-img";
-  img.src = dataUrl;
-  img.alt = caption || "插图";
-  img.addEventListener("click", (event) => {
-    event.stopPropagation();
-    img.classList.toggle("zoomed");
-  });
-  overlay.addEventListener("click", (event) => {
-    if (event.target === overlay) closeImageLightbox();
-  });
-  overlay.append(closeBtn, img);
-  if (caption) {
-    overlay.append(el("p", "lightbox-caption", caption));
-  }
-  document.body.append(overlay);
-}
-
-function closeImageLightbox() {
-  const existing = document.querySelector("#image-lightbox");
-  if (existing) existing.remove();
-}
-
-function populateFigure(figure, url, alt) {
-  figure.replaceChildren();
-  const cached = imageDataCache.get(url);
-  if (cached) {
-    const img = document.createElement("img");
-    img.className = "chapter-img";
-    img.src = cached;
-    img.alt = alt || "插图";
-    img.title = "点击放大查看";
-    img.addEventListener("click", () => openImageLightbox(cached, alt || ""));
-    figure.append(img);
-    if (alt) figure.append(el("figcaption", "chapter-caption", alt));
-    figure.append(el("span", "disguise-img-fallback muted", "[附图]"));
-    return;
-  }
-
-  const errMsg = imageErrorCache.get(url);
-  if (errMsg) {
-    const box = el("div", "img-placeholder img-error-box");
-    box.append(el("span", null, alt ? `${alt}（${errMsg}）` : errMsg));
-    const retry = el("button", null, "重试加载");
-    retry.addEventListener("click", () => {
-      imageErrorCache.delete(url);
-      populateFigure(figure, url, alt);
-      enqueueImageFetch(url, true);
-    });
-    box.append(retry);
-    figure.append(box);
-    return;
-  }
-
-  const loading = el("div", "img-placeholder", alt ? `正在加载插图：${alt}…` : "正在加载插图…");
-  figure.append(loading);
-  enqueueImageFetch(url);
-}
-
-function refreshFiguresForUrl(url) {
-  for (const figure of document.querySelectorAll("figure.chapter-figure")) {
-    if (figure.dataset.imgSrc === url) {
-      populateFigure(figure, url, figure.dataset.imgAlt || "");
-    }
+  } else {
+    updateScrollProgressLine();
   }
 }
 
@@ -1111,17 +1253,12 @@ function appendHighlightedText(parent, text, query) {
   let start = 0;
   let pos = lower.indexOf(qLower, start);
   while (pos !== -1) {
-    if (pos > start) {
-      parent.append(document.createTextNode(text.slice(start, pos)));
-    }
-    const mark = el("mark", "hit", text.slice(pos, pos + q.length));
-    parent.append(mark);
+    if (pos > start) parent.append(document.createTextNode(text.slice(start, pos)));
+    parent.append(el("mark", "hit", text.slice(pos, pos + q.length)));
     start = pos + q.length;
     pos = lower.indexOf(qLower, start);
   }
-  if (start < text.length) {
-    parent.append(document.createTextNode(text.slice(start)));
-  }
+  if (start < text.length) parent.append(document.createTextNode(text.slice(start)));
 }
 
 function renderChapterBlocks(container, message, query) {
@@ -1237,49 +1374,99 @@ function buildTocPanel() {
   return card;
 }
 
+function loadChapterThoughts() {
+  if (!state.bookId || !state.chapterUid) return;
+  if (state.thoughtsUid === state.chapterUid && state.thoughtsList.length > 0) return;
+  state.thoughtsLoading = true;
+  state.thoughtsList = [];
+  post({ type: "chapter-thoughts", bookId: state.bookId, chapterUid: state.chapterUid }, "thoughts");
+}
+
 function buildNotesPanel() {
   const card = el("div", "panel-card");
   const head = el("div", "panel-head");
-  head.append(el("strong", null, `我的划线与想法（${state.notesList.length}）`));
-  const actions = el("div", "row-actions");
-  const exportBtn = el("button", "primary", "导出到编辑器");
-  exportBtn.addEventListener("click", () => {
-    post({
-      type: "export-notes",
-      bookId: state.bookId,
-      bookTitle: state.bookTitle,
-      author: state.author,
-    });
+
+  const subTabs = el("div", "row-actions");
+  const mineBtn = el(
+    "button",
+    state.notesSubTab === "mine" ? "active-chip" : "",
+    `我的笔记（${state.notesList.length}）`
+  );
+  const chapBtn = el("button", state.notesSubTab === "chapter" ? "active-chip" : "", "本章书友想法");
+  mineBtn.addEventListener("click", () => {
+    state.notesSubTab = "mine";
+    state.notesLoading = true;
+    post({ type: "notes", bookId: state.bookId }, "notes");
+    renderChapter(state.chapterData, false);
   });
+  chapBtn.addEventListener("click", () => {
+    state.notesSubTab = "chapter";
+    loadChapterThoughts();
+    renderChapter(state.chapterData, false);
+  });
+  subTabs.append(mineBtn, chapBtn);
+
+  const actions = el("div", "row-actions");
+  if (state.notesSubTab === "mine") {
+    const exportBtn = el("button", "primary", "导出到编辑器");
+    exportBtn.addEventListener("click", () => {
+      post({
+        type: "export-notes",
+        bookId: state.bookId,
+        bookTitle: state.bookTitle,
+        author: state.author,
+      });
+    });
+    actions.append(exportBtn);
+  }
   const close = el("button", null, "收起");
   close.addEventListener("click", () => {
     state.notesOpen = false;
     renderChapter(state.chapterData, false);
   });
-  actions.append(exportBtn, close);
-  head.append(actions);
+  actions.append(close);
+  head.append(subTabs, actions);
   card.append(head);
 
-  if (state.notesLoading) {
-    card.append(el("p", "muted", "正在读取本书的划线和想法…"));
-    return card;
-  }
-  if (state.notesList.length === 0) {
-    card.append(el("p", "muted", "这本书暂时没有划线或想法记录。"));
+  if (state.notesSubTab === "mine") {
+    if (state.notesLoading) {
+      card.append(el("p", "muted", "正在读取本书的划线和想法…"));
+      return card;
+    }
+    if (state.notesList.length === 0) {
+      card.append(el("p", "muted", "这本书暂时没有你的划线或想法记录。"));
+      return card;
+    }
+    const list = el("div", "notes-list");
+    for (const note of state.notesList) {
+      const item = el("div", "note-item");
+      item.append(el("span", "muted", note.chapterTitle || "未分章"));
+      if (note.markText) item.append(el("blockquote", "note-quote", note.markText));
+      if (note.content) item.append(el("p", "note-thought", `想法：${note.content}`));
+      list.append(item);
+    }
+    card.append(list);
     return card;
   }
 
+  // Chapter community thoughts tab
+  if (state.thoughtsLoading) {
+    card.append(el("p", "muted", "正在加载本章热门书友想法…"));
+    return card;
+  }
+  if (state.thoughtsList.length === 0) {
+    card.append(el("p", "muted", "这一章暂时没有书友想法。"));
+    return card;
+  }
   const list = el("div", "notes-list");
-  for (const note of state.notesList) {
+  for (const t of state.thoughtsList) {
     const item = el("div", "note-item");
-    const cap = el("span", "muted", note.chapterTitle || "未分章");
-    item.append(cap);
-    if (note.markText) {
-      item.append(el("blockquote", "note-quote", note.markText));
-    }
-    if (note.content) {
-      item.append(el("p", "note-thought", `想法：${note.content}`));
-    }
+    const meta = el("div", "note-meta");
+    meta.append(el("span", null, t.author || "书友"));
+    if (t.likes > 0) meta.append(el("span", null, `赞 ${t.likes}`));
+    item.append(meta);
+    if (t.markText) item.append(el("blockquote", "note-quote", t.markText));
+    item.append(el("p", "note-thought", t.content));
     list.append(item);
   }
   card.append(list);
@@ -1309,8 +1496,7 @@ function onMessage(raw) {
       state.name = message.name || "";
       state.hasRefreshToken = !!message.hasRefreshToken;
       state.lastReading = message.lastReading || null;
-      who.textContent = state.loggedIn ? state.name : "";
-      syncTabs();
+      syncChrome();
       if (state.loggedIn) {
         main.replaceChildren(el("p", "muted", "正在加载书架…"));
         post({ type: "shelf" }, "shelf");
@@ -1362,10 +1548,9 @@ function onMessage(raw) {
       state.hasRefreshToken = !!message.hasRefreshToken;
       state.qrSvg = "";
       state.qrBlocked = false;
-      who.textContent = state.name;
       showBanner("");
       state.activeTab = "shelf";
-      syncTabs();
+      syncChrome();
       main.replaceChildren(el("p", "muted", "登录成功，正在加载书架…"));
       post({ type: "shelf" }, "shelf");
       break;
@@ -1385,10 +1570,10 @@ function onMessage(raw) {
       state.chapterUid = 0;
       state.chapterData = null;
       state.activeTab = "shelf";
-      who.textContent = "";
+      settingsPanel.hidden = true;
       state.qrSvg = "";
       state.qrHint = "已退出登录，正在重新生成二维码…";
-      syncTabs();
+      syncChrome();
       renderLogin();
       post({ type: "start-login" });
       break;
@@ -1396,7 +1581,7 @@ function onMessage(raw) {
     case "command-refresh-shelf":
       if (state.loggedIn) {
         state.activeTab = "shelf";
-        syncTabs();
+        syncChrome();
         showBanner("正在刷新书架…");
         post({ type: "shelf" }, "shelf");
       }
@@ -1413,18 +1598,16 @@ function onMessage(raw) {
       else if (state.activeTab === "store") renderStore();
       break;
 
-    case "book":
+    case "book": {
       if (isStale(message, "book")) return;
       state.chapters = message.chapters || [];
       state.cloudChapterUid = message.cloudChapterUid || 0;
       if (message.fromCache) showBanner("网络波动，已从本地缓存加载目录");
       const targetUid = message.resumeUid || state.chapters[0]?.uid;
-      if (targetUid) {
-        loadChapter(targetUid);
-      } else {
-        showBanner("这本书没有可读的章节", true);
-      }
+      if (targetUid) loadChapter(targetUid);
+      else showBanner("这本书没有可读的章节", true);
       break;
+    }
 
     case "chapter":
       if (isStale(message, "chapter")) return;
@@ -1437,6 +1620,7 @@ function onMessage(raw) {
         title: (state.chapters.find((c) => c.uid === message.chapterUid) || {}).title || "",
       };
       renderChapter(message, true);
+      scheduleNextChapterPrefetch();
       break;
 
     case "image-data":
@@ -1445,7 +1629,7 @@ function onMessage(raw) {
       if (message.url && message.dataUrl) {
         imageDataCache.set(message.url, message.dataUrl);
         imageErrorCache.delete(message.url);
-        refreshFiguresForUrl(message.url);
+        refreshImagesForUrl(message.url);
       }
       drainImageQueue();
       break;
@@ -1455,7 +1639,7 @@ function onMessage(raw) {
       imagePending.delete(message.url);
       if (message.url) {
         imageErrorCache.set(message.url, message.message || "图片加载失败");
-        refreshFiguresForUrl(message.url);
+        refreshImagesForUrl(message.url);
       }
       drainImageQueue();
       break;
@@ -1464,12 +1648,30 @@ function onMessage(raw) {
       if (isStale(message, "notes")) return;
       state.notesLoading = false;
       state.notesList = message.notes || [];
-      if (state.activeTab === "reader" && state.chapterData) {
-        renderChapter(state.chapterData, false);
+      if (state.activeTab === "reader" && state.chapterData) renderChapter(state.chapterData, false);
+      break;
+
+    case "chapter-thoughts":
+      if (isStale(message, "thoughts")) return;
+      state.thoughtsLoading = false;
+      state.thoughtsUid = message.chapterUid || 0;
+      state.thoughtsList = message.thoughts || [];
+      if (state.activeTab === "reader" && state.chapterData) renderChapter(state.chapterData, false);
+      break;
+
+    case "category-books":
+      if (isStale(message, "category")) return;
+      state.storeLoading = false;
+      if (message.categoryId) {
+        state.categoryCache.set(message.categoryId, message.books || []);
+      }
+      if (state.storeMode === "category" && state.storeCategory === message.categoryId) {
+        state.storeBooks = message.books || [];
+        renderStore();
       }
       break;
 
-    case "search-results":
+    case "search-results": {
       if (isStale(message, "search")) return;
       state.storeLoading = false;
       const incoming = message.books || [];
@@ -1485,6 +1687,7 @@ function onMessage(raw) {
       state.storeNextMaxIdx = message.nextMaxIdx || state.storeBooks.length;
       renderStore();
       break;
+    }
 
     case "added-shelf":
       showBanner("已加入书架，正在同步…");
@@ -1500,6 +1703,9 @@ function onMessage(raw) {
       break;
 
     case "cache-cleared":
+      imageDataCache.clear();
+      imageErrorCache.clear();
+      state.categoryCache.clear();
       showBanner(`已清理本地缓存（共 ${message.count || 0} 项）`);
       break;
 
@@ -1507,13 +1713,15 @@ function onMessage(raw) {
       stopPoll();
       state.storeLoading = false;
       state.notesLoading = false;
+      state.thoughtsLoading = false;
       showBanner(message.message || "操作失败", true);
       if (message.message && message.message.includes("登录已失效")) {
         state.loggedIn = false;
-        who.textContent = "";
         state.activeTab = "shelf";
-        syncTabs();
+        syncChrome();
         renderLogin();
+      } else if (state.activeTab === "store") {
+        renderStore();
       } else if (state.loginMode === "cookie" && !state.loggedIn) {
         renderLogin();
       }
@@ -1544,6 +1752,7 @@ main.addEventListener(
   "scroll",
   () => {
     if (state.activeTab !== "reader" || !state.bookId || !state.chapterUid) return;
+    updateScrollProgressLine();
     window.clearTimeout(scrollTimer);
     scrollTimer = window.setTimeout(() => {
       const maxScroll = main.scrollHeight - main.clientHeight;
@@ -1560,11 +1769,6 @@ main.addEventListener(
 );
 
 /* ==================== Header, Tabs & Settings Wiring ==================== */
-
-brand.addEventListener("click", () => {
-  if (state.prefs.disguise) return;
-  switchTab("shelf");
-});
 
 for (const btn of tabsBar.querySelectorAll(".tab")) {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -1588,6 +1792,14 @@ document.querySelector("#font-up").addEventListener("click", () => {
   savePrefs();
 });
 
+for (const btn of document.querySelectorAll("#font-family-group button")) {
+  btn.addEventListener("click", () => {
+    state.prefs.fontFamily = btn.dataset.ff;
+    applyPrefs();
+    savePrefs();
+  });
+}
+
 for (const btn of document.querySelectorAll("#theme-group button")) {
   btn.addEventListener("click", () => {
     state.prefs.theme = btn.dataset.theme;
@@ -1610,50 +1822,28 @@ indentToggle.addEventListener("click", () => {
   savePrefs();
 });
 
-const commitDisguiseTitle = () => {
-  const val = disguiseInput.value.trim() || "工作记录.docx";
-  state.prefs.disguiseTitle = val;
+syncToggle.addEventListener("click", () => {
+  state.prefs.syncProgress = state.prefs.syncProgress === false;
   applyPrefs();
   savePrefs();
-  showBanner("伪装标题已保存");
-};
-document.querySelector("#disguise-save").addEventListener("click", commitDisguiseTitle);
-disguiseInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") commitDisguiseTitle();
 });
 
 document.querySelector("#clear-cache").addEventListener("click", () => {
   post({ type: "clear-cache" });
 });
 
-function toggleDisguise() {
-  state.prefs.disguise = !state.prefs.disguise;
-  if (state.prefs.disguise) settingsPanel.hidden = true;
-  applyPrefs();
-  savePrefs();
-}
-
-document.querySelector("#disguise").addEventListener("click", toggleDisguise);
 document.querySelector("#browser").addEventListener("click", () => {
   post({ type: "open-external", bookId: state.activeTab === "reader" ? state.bookId : "" });
 });
+
 document.querySelector("#logout").addEventListener("click", () => post({ type: "logout" }));
 
 /* ==================== Keyboard Shortcuts ==================== */
 
 document.addEventListener("keydown", (event) => {
-  // Alt+D: Boss key toggle disguise anywhere
-  if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "d") {
-    event.preventDefault();
-    toggleDisguise();
-    return;
-  }
-
-  // Ctrl+F / Cmd+F inside reader opens in-chapter search
   if (
     state.activeTab === "reader" &&
     state.chapterData &&
-    !state.prefs.disguise &&
     (event.ctrlKey || event.metaKey) &&
     event.key.toLowerCase() === "f"
   ) {
@@ -1700,11 +1890,9 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     goChapter(idx + 1);
   } else if (event.key === "t" || event.key === "T") {
-    if (!state.prefs.disguise) {
-      state.tocOpen = !state.tocOpen;
-      state.notesOpen = false;
-      renderChapter(state.chapterData, false);
-    }
+    state.tocOpen = !state.tocOpen;
+    state.notesOpen = false;
+    renderChapter(state.chapterData, false);
   } else if (event.key === "j") {
     main.scrollBy({ top: 140, behavior: "smooth" });
   } else if (event.key === "k") {
@@ -1717,6 +1905,6 @@ document.addEventListener("keydown", (event) => {
 });
 
 applyPrefs();
-syncTabs();
+syncChrome();
 openidea.onMessage(onMessage);
 post({ type: "hello" });

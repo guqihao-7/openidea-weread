@@ -1,11 +1,11 @@
 id = "guqihao.weread"
 name = "微信读书"
-version = "0.2.1"
-description = "在侧边栏扫码或导入 Cookie 登录微信读书，支持书架分组、书城搜书、章节正文与插图阅读、行内注释、本地缓存、笔记导出与伪装模式。"
+version = "0.3.0"
+description = "在 OpenIDEA 侧边栏阅读微信读书：书架封面与云端分组、书城榜单搜书、章节正文与插图、行内注释、书友想法、云端进度双向同步与本地预缓存。"
 authors = ["guqihao-7"]
 homepage = "https://github.com/guqihao-7/openidea-weread"
 license = "MIT"
-change-notes = "0.2.1 — 支持章节插图（含 SVG 插图）代理加载与点击放大查看；修复行内注释被拆成独立图片占位块的问题，改为行内可展开「注」气泡。"
+change-notes = "0.3.0 — 移除多余伪装功能并精简顶栏；新增书架/书城封面、书城榜单与分类发现、云端阅读进度同步、下一章后台预缓存、本章书友想法、字数/阅读时长估算、实时阅读进度条与宋体/黑体切换。"
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.19"
@@ -17,7 +17,6 @@ activation = [
   "on-command:open-site",
   "on-command:read-here",
   "on-command:export-notes",
-  "on-command:toggle-disguise",
   "on-command:import-cookie",
   "on-command:logout",
 ]
@@ -36,9 +35,9 @@ optional = [
 
 [capabilities.reasons]
 storage = "在本机记住登录会话、阅读进度、章节缓存和阅读设置。拒绝后每次重启都要重新登录。"
-"net:weread.qq.com" = "向微信读书网页申请登录、自动续期、书架、目录、正文、笔记和书城搜索。"
-"net:*.weread.qq.com" = "读取书架、目录、笔记的备用接口，以及加载章节内的官方插图（res/cdn.weread.qq.com）。"
-"net:*.myqcloud.com" = "加载微信读书托管在腾讯云对象存储上的章节插图与关系图。"
+"net:weread.qq.com" = "向微信读书网页申请登录、自动续期、书架、目录、正文、笔记、书友想法、进度同步与书城榜单/搜索。"
+"net:*.weread.qq.com" = "读取书架、目录、笔记的备用接口，以及加载书籍封面与章节插图（res/cdn.weread.qq.com）。"
+"net:*.myqcloud.com" = "加载微信读书托管在腾讯云对象存储上的书籍封面、章节插图与关系图。"
 "net:*.qpic.cn" = "加载部分公众号或书籍中来自腾讯图床的插图。"
 "net:ask" = "当极少数图书插图位于其它 HTTPS 域名时，由 IDE 询问是否允许加载。"
 
@@ -68,11 +67,6 @@ category = "微信读书"
 [[contributes.commands]]
 id = "export-notes"
 title = "微信读书: 在编辑器中导出本书笔记"
-category = "微信读书"
-
-[[contributes.commands]]
-id = "toggle-disguise"
-title = "微信读书: 切换伪装模式"
 category = "微信读书"
 
 [[contributes.commands]]

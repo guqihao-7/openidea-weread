@@ -130,6 +130,8 @@ pub struct Book {
     pub format: Option<String>,
     #[serde(default)]
     pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +234,10 @@ pub struct StoreBook {
     pub rating: Option<String>,
     pub rating_title: Option<String>,
     pub reading_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,6 +261,15 @@ pub struct BookNote {
     pub range_start: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterThought {
+    pub author: String,
+    pub mark_text: String,
+    pub content: String,
+    pub likes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginUpdate {
     Success(Session),
@@ -270,6 +285,9 @@ pub enum LoginUpdate {
 pub struct Prefs {
     #[serde(default = "default_font")]
     pub font_size: u32,
+    /// `"serif"` or `"sans"`.
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
     #[serde(default = "default_line_height")]
     pub line_height: String,
     /// `"auto"`, `"paper"`, `"green"`, or `"dark"`.
@@ -278,12 +296,11 @@ pub struct Prefs {
     /// Legacy boolean kept for backward compatibility with 0.1.0 storage.
     #[serde(default)]
     pub paper: bool,
-    #[serde(default = "default_indent")]
+    #[serde(default = "default_true")]
     pub indent: bool,
-    #[serde(default)]
-    pub disguise: bool,
-    #[serde(default = "default_disguise_title")]
-    pub disguise_title: String,
+    /// Report chapter reading progress back to WeChat Read cloud.
+    #[serde(default = "default_true")]
+    pub sync_progress: bool,
     /// `"all"`, `"archive"`, or `"status"`.
     #[serde(default = "default_shelf_group")]
     pub shelf_group: String,
@@ -296,16 +313,16 @@ fn default_font() -> u32 {
     18
 }
 
+fn default_font_family() -> String {
+    "serif".into()
+}
+
 fn default_line_height() -> String {
     "normal".into()
 }
 
-fn default_indent() -> bool {
+fn default_true() -> bool {
     true
-}
-
-fn default_disguise_title() -> String {
-    "工作记录.docx".into()
 }
 
 fn default_shelf_group() -> String {
@@ -320,12 +337,12 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             font_size: default_font(),
+            font_family: default_font_family(),
             line_height: default_line_height(),
             theme: "auto".into(),
             paper: false,
-            indent: default_indent(),
-            disguise: false,
-            disguise_title: default_disguise_title(),
+            indent: true,
+            sync_progress: true,
             shelf_group: default_shelf_group(),
             shelf_sort: default_shelf_sort(),
         }
@@ -335,6 +352,10 @@ impl Default for Prefs {
 impl Prefs {
     pub fn clamped(mut self) -> Self {
         self.font_size = self.font_size.clamp(14, 32);
+        self.font_family = match self.font_family.as_str() {
+            "serif" | "sans" => self.font_family,
+            _ => default_font_family(),
+        };
         self.line_height = match self.line_height.as_str() {
             "compact" | "normal" | "loose" => self.line_height,
             _ => default_line_height(),
@@ -345,12 +366,6 @@ impl Prefs {
             _ => "auto".into(),
         };
         self.paper = self.theme == "paper";
-        let title = self.disguise_title.trim();
-        self.disguise_title = if title.is_empty() {
-            default_disguise_title()
-        } else {
-            title.chars().take(40).collect()
-        };
         self.shelf_group = match self.shelf_group.as_str() {
             "all" | "archive" | "status" => self.shelf_group,
             _ => default_shelf_group(),
@@ -544,6 +559,81 @@ pub fn review_list_urls(book_id: &str) -> Result<[String; 2], String> {
         ),
         format!("https://i.weread.qq.com/review/list?bookId={book_id}&listType=11&mine=1&synckey=0"),
     ])
+}
+
+pub fn chapter_thoughts_url(book_id: &str, uid: u32) -> Result<String, String> {
+    if !valid_id(book_id) || uid == 0 {
+        return Err("章节编号无效".into());
+    }
+    Ok(format!(
+        "https://weread.qq.com/web/review/list?bookId={book_id}&chapterUid={uid}&listType=11&maxIdx=0&count=20&synckey=0"
+    ))
+}
+
+pub fn category_page_url(category_id: &str) -> Result<String, String> {
+    let trimmed = category_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("榜单编号无效".into());
+    }
+    Ok(format!("https://weread.qq.com/web/category/{trimmed}"))
+}
+
+pub fn report_progress_url() -> &'static str {
+    "https://weread.qq.com/web/book/read"
+}
+
+pub fn report_progress_body(
+    book_id: &str,
+    uid: u32,
+    chapter_idx: u32,
+    now_secs: u64,
+    rand_n: u32,
+) -> Result<String, String> {
+    if !valid_id(book_id) || uid == 0 {
+        return Err("章节编号无效".into());
+    }
+    let b = calc_hash(book_id);
+    let c = calc_hash(&uid.to_string());
+    let ts = now_secs.saturating_mul(1000);
+    let rn = rand_n % 1000;
+    let fields = vec![
+        ("appId", "wereader.openidea".to_string()),
+        ("b", b.clone()),
+        ("c", c.clone()),
+        ("ci", chapter_idx.to_string()),
+        ("co", "0".to_string()),
+        ("ct", now_secs.to_string()),
+        ("pc", SHARD_PC.to_string()),
+        ("pr", "0".to_string()),
+        ("ps", SHARD_PS.to_string()),
+        ("rn", rn.to_string()),
+        ("rt", "5".to_string()),
+        ("sm", String::new()),
+        ("ts", ts.to_string()),
+    ];
+    let s = sign_payload(&fields);
+    Ok(json!({
+        "appId": "wereader.openidea",
+        "b": b,
+        "c": c,
+        "ci": chapter_idx,
+        "co": 0,
+        "sm": "",
+        "pr": 0,
+        "rt": 5,
+        "ts": ts,
+        "rn": rn,
+        "ps": SHARD_PS,
+        "pc": SHARD_PC,
+        "ct": now_secs,
+        "s": s,
+    })
+    .to_string())
 }
 
 /// Real WeChat Read web reader URL using the hashed book slug.
@@ -762,6 +852,10 @@ pub fn parse_shelf(body: &str) -> Result<ShelfData, String> {
             .and_then(Value::as_bool)
             .or_else(|| book.get("finishReading").and_then(Value::as_u64).map(|n| n != 0))
             .unwrap_or(false);
+        let cover = book
+            .get("cover")
+            .and_then(Value::as_str)
+            .and_then(normalize_image_url);
         books.push(Book {
             id,
             title,
@@ -772,6 +866,7 @@ pub fn parse_shelf(body: &str) -> Result<ShelfData, String> {
             cloud_chapter_uid: None,
             format,
             category,
+            cover,
         });
     }
 
@@ -1032,6 +1127,57 @@ pub fn parse_plain_chapter(text: &str) -> ChapterText {
     limit_blocks(blocks, false)
 }
 
+fn normalize_store_book(info: &Value, outer: &Value) -> Option<StoreBook> {
+    let id = json_id(info.get("bookId")).filter(|id| valid_id(id))?;
+    let title = text_field(info, &["title", "bookTitle"]).unwrap_or_else(|| "未命名".into());
+    let author = text_field(info, &["author", "authorName"]).unwrap_or_default();
+    let intro = info
+        .get("intro")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(400)
+        .collect();
+    let category = text_field(info, &["category"]).unwrap_or_default();
+    let rating = info
+        .get("newRating")
+        .and_then(Value::as_u64)
+        .filter(|&r| r > 0)
+        .map(|r| format!("{:.1}%", (r as f64) / 10.0));
+    let rating_title = info
+        .pointer("/newRatingDetail/title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let reading_count = outer
+        .get("readingCount")
+        .or_else(|| info.get("readingCount"))
+        .and_then(Value::as_u64);
+    let cover = info
+        .get("cover")
+        .and_then(Value::as_str)
+        .and_then(normalize_image_url);
+    let rank = outer
+        .get("searchIdx")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&r| r > 0);
+    Some(StoreBook {
+        id,
+        title,
+        author,
+        intro,
+        category,
+        rating,
+        rating_title,
+        reading_count,
+        cover,
+        rank,
+    })
+}
+
 pub fn parse_search_results(body: &str, max_idx: usize) -> Result<SearchPage, String> {
     let value: Value = serde_json::from_str(body).map_err(|_| "搜索结果不是 JSON".to_string())?;
     let raw_list = value
@@ -1042,45 +1188,9 @@ pub fn parse_search_results(body: &str, max_idx: usize) -> Result<SearchPage, St
     let mut books = Vec::new();
     for item in &raw_list {
         let info = item.get("bookInfo").unwrap_or(item);
-        let Some(id) = json_id(info.get("bookId")).filter(|id| valid_id(id)) else {
-            continue;
-        };
-        let title = text_field(info, &["title", "bookTitle"]).unwrap_or_else(|| "未命名".into());
-        let author = text_field(info, &["author", "authorName"]).unwrap_or_default();
-        let intro = info
-            .get("intro")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .chars()
-            .take(400)
-            .collect();
-        let category = text_field(info, &["category"]).unwrap_or_default();
-        let rating = info
-            .get("newRating")
-            .and_then(Value::as_u64)
-            .filter(|&r| r > 0)
-            .map(|r| format!("{:.1}%", (r as f64) / 10.0));
-        let rating_title = info
-            .pointer("/newRatingDetail/title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let reading_count = item
-            .get("readingCount")
-            .or_else(|| info.get("readingCount"))
-            .and_then(Value::as_u64);
-        books.push(StoreBook {
-            id,
-            title,
-            author,
-            intro,
-            category,
-            rating,
-            rating_title,
-            reading_count,
-        });
+        if let Some(book) = normalize_store_book(info, item) {
+            books.push(book);
+        }
     }
     let total_count = value
         .get("totalCount")
@@ -1097,6 +1207,114 @@ pub fn parse_search_results(body: &str, max_idx: usize) -> Result<SearchPage, St
         has_more,
         next_max_idx,
     })
+}
+
+/// Parses `window.__INITIAL_STATE__.categoryStoreModule.categoryBookList` from
+/// `https://weread.qq.com/web/category/<id>`.
+pub fn parse_category_books(html: &str) -> Result<Vec<StoreBook>, String> {
+    let json_str =
+        extract_initial_state_json(html).ok_or_else(|| "未能解析榜单页面数据".to_string())?;
+    let state: Value =
+        serde_json::from_str(json_str).map_err(|_| "榜单页面数据格式异常".to_string())?;
+    let list = state
+        .pointer("/categoryStoreModule/categoryBookList")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "榜单暂无数据".to_string())?;
+    let mut books = Vec::new();
+    for item in list {
+        let info = item.get("bookInfo").unwrap_or(item);
+        if let Some(book) = normalize_store_book(info, item) {
+            books.push(book);
+        }
+    }
+    Ok(books)
+}
+
+fn extract_initial_state_json(html: &str) -> Option<&str> {
+    let marker = "window.__INITIAL_STATE__=";
+    let at = html.find(marker)?;
+    let start_rel = html[at + marker.len()..].find('{')?;
+    let start = at + marker.len() + start_rel;
+    let bytes = html.as_bytes();
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut quote: u8 = 0;
+    let mut escaped = false;
+    for (offset, &b) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == quote {
+                in_string = false;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_string = true;
+            quote = b;
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(&html[start..=start + offset]);
+            }
+        }
+    }
+    None
+}
+
+/// Parses community thoughts for a chapter from `/web/review/list?listType=11`.
+pub fn parse_chapter_thoughts(body: &str) -> Vec<ChapterThought> {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(reviews) = value.get("reviews").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in reviews {
+        let r = entry.get("review").unwrap_or(entry);
+        let content = r
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let mark_text = r
+            .get("abstract")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if content.is_empty() {
+            continue;
+        }
+        let author = r
+            .pointer("/user/name")
+            .or_else(|| entry.pointer("/user/name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("书友")
+            .chars()
+            .take(30)
+            .collect();
+        let likes = entry
+            .get("likesCount")
+            .or_else(|| r.get("likesCount"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        out.push(ChapterThought {
+            author,
+            mark_text: mark_text.chars().take(240).collect(),
+            content: content.chars().take(600).collect(),
+            likes,
+        });
+    }
+    out
 }
 
 pub fn parse_notes(
@@ -2213,5 +2431,24 @@ mod tests {
         assert_eq!(page.books[0].rating_title.as_deref(), Some("神作"));
         assert!(page.has_more);
         assert_eq!(page.next_max_idx, 1);
+    }
+
+    #[test]
+    fn category_ssr_html_and_chapter_thoughts_parse_cleanly() {
+        let html = r#"<html><script>window.__INITIAL_STATE__={"categoryStoreModule":{"categoryBookList":[{"searchIdx":1,"readingCount":9800,"bookInfo":{"bookId":"822995","title":"三体","author":"刘慈欣","cover":"https://cdn.weread.qq.com/c.jpg","newRating":930}}]}};(function(){})();</script></html>"#;
+        let books = parse_category_books(html).unwrap();
+        assert_eq!(books.len(), 1);
+        assert_eq!(books[0].rank, Some(1));
+        assert_eq!(books[0].cover.as_deref(), Some("https://cdn.weread.qq.com/c.jpg"));
+
+        let reviews = r#"{"reviews":[{"likesCount":12,"review":{"abstract":"原句","content":"写得真好","user":{"name":"书友A"}}}]}"#;
+        let thoughts = parse_chapter_thoughts(reviews);
+        assert_eq!(thoughts.len(), 1);
+        assert_eq!(thoughts[0].author, "书友A");
+        assert_eq!(thoughts[0].likes, 12);
+
+        let report = report_progress_body("822995", 4, 2, 1_735_000_000, 42).unwrap();
+        assert!(report.contains("\"appId\":\"wereader.openidea\""));
+        assert!(report.contains("\"s\":\""));
     }
 }

@@ -18,14 +18,15 @@ use serde_json::{Value, json};
 use crate::client::{
     Chapter, ChapterText, LOGIN_POLL_MS, LoginUpdate, Prefs, READ_TIMEOUT_MS, Session, USER_AGENT,
     absorb_cookies, anonymous_headers, auth_headers, book_info_url, book_progress_url,
-    bookmark_list_urls, chapter_list_body, chapter_list_urls, chapter_markdown, chapter_shard_body,
-    chapter_shard_url, confirm_url, extract_cookies, image_mime_type, is_renewal_dead,
-    is_weread_cookie_host, legacy_chapter_urls, login_info_url, login_uid_url, normalize_image_url,
-    notes_markdown, parse_book_info, parse_book_progress, parse_chapter_body, parse_chapters,
+    bookmark_list_urls, category_page_url, chapter_list_body, chapter_list_urls, chapter_markdown,
+    chapter_shard_body, chapter_shard_url, chapter_thoughts_url, confirm_url, extract_cookies,
+    image_mime_type, is_renewal_dead, is_weread_cookie_host, legacy_chapter_urls, login_info_url,
+    login_uid_url, normalize_image_url, notes_markdown, parse_book_info, parse_book_progress,
+    parse_category_books, parse_chapter_body, parse_chapter_thoughts, parse_chapters,
     parse_login_info, parse_login_uid, parse_notes, parse_plain_chapter, parse_search_results,
     parse_shelf, parse_user_name, reader_url, renewal_body, renewal_succeeded, renewal_url,
-    review_list_urls, search_books_url, shelf_add_body, shelf_add_url, shelf_urls, site_url,
-    unauthorized, url_host, user_info_urls, valid_id,
+    report_progress_body, report_progress_url, review_list_urls, search_books_url, shelf_add_body,
+    shelf_add_url, shelf_urls, site_url, unauthorized, url_host, user_info_urls, valid_id,
 };
 use crate::crypto::{base64_encode, decode_shard, verify_shard};
 use crate::qr;
@@ -81,22 +82,6 @@ impl Plugin for Weread {
                 let _ = host::post_view_message(
                     VIEW,
                     &json!({"type": "command-refresh-shelf"}).to_string(),
-                );
-                Ok(None)
-            }
-            "toggle-disguise" => {
-                let mut prefs = load_prefs();
-                prefs.disguise = !prefs.disguise;
-                save_prefs_value(&prefs).map_err(Error::Failed)?;
-                let name = load_session()
-                    .ok()
-                    .flatten()
-                    .map(|s| s.name)
-                    .unwrap_or_default();
-                touch_status(&name, &prefs);
-                let _ = host::post_view_message(
-                    VIEW,
-                    &json!({"type": "prefs", "prefs": prefs}).to_string(),
                 );
                 Ok(None)
             }
@@ -233,9 +218,11 @@ fn dispatch(text: &str) -> Result<Value, String> {
             request.get("force").and_then(Value::as_bool).unwrap_or(false),
         ),
         "chapter" => chapter(&request),
+        "prefetch-chapter" => prefetch_chapter(&request),
         "fetch-image" => fetch_image(request.get("url").and_then(Value::as_str).unwrap_or("")),
         "save-scroll" => save_scroll(&request),
         "notes" => notes(request.get("bookId").and_then(Value::as_str).unwrap_or("")),
+        "chapter-thoughts" => chapter_thoughts(&request),
         "export-notes" => export_notes(&request),
         "search-books" => search_books(
             request.get("keyword").and_then(Value::as_str).unwrap_or(""),
@@ -243,6 +230,12 @@ fn dispatch(text: &str) -> Result<Value, String> {
                 .get("maxIdx")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize,
+        ),
+        "category-books" => category_books(
+            request
+                .get("categoryId")
+                .and_then(Value::as_str)
+                .unwrap_or("rising"),
         ),
         "add-shelf" => add_shelf(request.get("bookId").and_then(Value::as_str).unwrap_or("")),
         "open-external" => open_external(request.get("bookId").and_then(Value::as_str)),
@@ -665,6 +658,20 @@ fn chapter(request: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| format!("第 {uid} 章"));
     save_reading_cursor(book_id, uid, &book_title, &author, &title);
 
+    // Best-effort cloud reading progress sync so phone & IDE stay in sync.
+    if load_prefs().sync_progress {
+        let chapter_idx = request
+            .get("chapterIdx")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| {
+                load_cached_toc(book_id)
+                    .and_then(|toc| toc.into_iter().find(|c| c.uid == uid).map(|c| c.idx))
+            })
+            .unwrap_or(0);
+        report_progress_best_effort(&mut session, book_id, uid, chapter_idx);
+    }
+
     let scroll_ratio = load_scroll_ratio(book_id, uid);
     Ok(json!({
         "type": "chapter",
@@ -676,6 +683,92 @@ fn chapter(request: &Value) -> Result<Value, String> {
         "truncated": text.truncated,
         "fromCache": from_cache,
         "scrollRatio": scroll_ratio,
+    }))
+}
+
+fn prefetch_chapter(request: &Value) -> Result<Value, String> {
+    let book_id = request.get("bookId").and_then(Value::as_str).unwrap_or("");
+    let uid = request
+        .get("chapterUid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    if !valid_id(book_id) || uid == 0 {
+        return Ok(json!({"type": "prefetched", "ok": false}));
+    }
+    if load_cached_chapter(book_id, uid).is_some() {
+        return Ok(json!({"type": "prefetched", "bookId": book_id, "chapterUid": uid, "ok": true}));
+    }
+    let Ok(mut session) = require_session() else {
+        return Ok(json!({"type": "prefetched", "ok": false}));
+    };
+    let ok = read_chapter_with(&mut session, book_id, uid, false)
+        .map(|(text, _)| !text.encrypted && !text.paragraphs.is_empty())
+        .unwrap_or(false);
+    Ok(json!({"type": "prefetched", "bookId": book_id, "chapterUid": uid, "ok": ok}))
+}
+
+fn report_progress_best_effort(session: &mut Session, book_id: &str, uid: u32, chapter_idx: u32) {
+    let now = unix_now_secs();
+    let rand_n = (now as u32).wrapping_mul(17).wrapping_add(uid) % 1000;
+    let Ok(body) = report_progress_body(book_id, uid, chapter_idx, now, rand_n) else {
+        return;
+    };
+    if let Ok((_status, _text, headers)) =
+        post_raw(report_progress_url(), body.as_bytes(), session, 2_500)
+    {
+        absorb_cookies(session, &headers);
+        let _ = save_session(session);
+    }
+}
+
+fn chapter_thoughts(request: &Value) -> Result<Value, String> {
+    let book_id = request.get("bookId").and_then(Value::as_str).unwrap_or("");
+    let uid = request
+        .get("chapterUid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let url = chapter_thoughts_url(book_id, uid)?;
+    let mut session = require_session()?;
+    let body = fetch_first_ok_get(&mut session, &[url])?;
+    let thoughts = body
+        .as_deref()
+        .map(parse_chapter_thoughts)
+        .unwrap_or_default();
+    Ok(json!({
+        "type": "chapter-thoughts",
+        "bookId": book_id,
+        "chapterUid": uid,
+        "thoughts": thoughts,
+    }))
+}
+
+fn category_books(category_id: &str) -> Result<Value, String> {
+    let url = category_page_url(category_id)?;
+    let session = load_session().ok().flatten();
+    let mut request = HttpRequest::get(&url);
+    let headers = match session.as_ref() {
+        Some(s) => auth_headers(s),
+        None => anonymous_headers(),
+    };
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("accept") {
+            continue;
+        }
+        request = request.header(&name, &value);
+    }
+    request = request.header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    request.timeout_ms = Some(8_000);
+    let response = host::fetch(&request).map_err(|err| friendly_net(err.to_string()))?;
+    if response.status >= 400 {
+        return Err(format!("榜单加载失败（HTTP {}）", response.status));
+    }
+    let books = parse_category_books(&response.text())?;
+    Ok(json!({
+        "type": "category-books",
+        "categoryId": category_id,
+        "books": books,
     }))
 }
 
@@ -1177,6 +1270,9 @@ fn save_prefs(request: &Value) -> Result<Value, String> {
     {
         prefs.font_size = n;
     }
+    if let Some(ff) = request.get("fontFamily").and_then(Value::as_str) {
+        prefs.font_family = ff.to_string();
+    }
     if let Some(lh) = request.get("lineHeight").and_then(Value::as_str) {
         prefs.line_height = lh.to_string();
     }
@@ -1188,11 +1284,8 @@ fn save_prefs(request: &Value) -> Result<Value, String> {
     if let Some(indent) = request.get("indent").and_then(Value::as_bool) {
         prefs.indent = indent;
     }
-    if let Some(disguise) = request.get("disguise").and_then(Value::as_bool) {
-        prefs.disguise = disguise;
-    }
-    if let Some(title) = request.get("disguiseTitle").and_then(Value::as_str) {
-        prefs.disguise_title = title.to_string();
+    if let Some(sync) = request.get("syncProgress").and_then(Value::as_bool) {
+        prefs.sync_progress = sync;
     }
     if let Some(group) = request.get("shelfGroup").and_then(Value::as_str) {
         prefs.shelf_group = group.to_string();
@@ -1202,12 +1295,6 @@ fn save_prefs(request: &Value) -> Result<Value, String> {
     }
     let prefs = prefs.clamped();
     save_prefs_value(&prefs)?;
-    let name = load_session()
-        .ok()
-        .flatten()
-        .map(|s| s.name)
-        .unwrap_or_default();
-    touch_status(&name, &prefs);
     Ok(json!({"type": "prefs", "prefs": prefs}))
 }
 
@@ -1472,19 +1559,17 @@ fn friendly_net(message: String) -> String {
     }
 }
 
-fn touch_status(name: &str, prefs: &Prefs) {
-    let (text, tooltip) = if prefs.disguise {
-        (prefs.disguise_title.clone(), prefs.disguise_title.clone())
-    } else if name.is_empty() {
-        ("微信读书".into(), "打开微信读书".into())
+fn touch_status(name: &str, _prefs: &Prefs) {
+    let text = if name.is_empty() {
+        "微信读书".into()
     } else {
-        (format!("微信读书 · {name}"), "打开微信读书".into())
+        format!("微信读书 · {name}")
     };
     host::set_status_item(
         "weread",
         &StatusItem {
             text,
-            tooltip: Some(tooltip),
+            tooltip: Some("打开微信读书".into()),
             command: Some("open".into()),
         },
     );
