@@ -1,29 +1,48 @@
-//! Tool-window protocol. The page posts one JSON message; the plugin answers
-//! on the same view. Nothing here remembers the session in memory: OpenIDEA
-//! may drop the instance, and [`openidea_plugin::host::storage`] is what
-//! survives a restart.
+//! Tool-window protocol and OpenIDEA command handlers.
+//!
+//! Nothing sensitive or stateful lives only in instance memory: OpenIDEA may
+//! reclaim the WASM instance while idle, so session, preferences, reading
+//! progress, and the bounded chapter LRU cache all live in
+//! [`openidea_plugin::host::storage`].
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    ContentTab, Error, HttpRequest, Invocation, Plugin, StatusItem, host, register_plugin,
+    ContentTab, Error, HttpRequest, Invocation, NotificationLevel, Plugin, StatusItem, host,
+    register_plugin,
 };
 use serde_json::{Value, json};
 
 use crate::client::{
-    Chapter, LOGIN_POLL_MS, LoginUpdate, Prefs, READ_TIMEOUT_MS, Session, absorb_cookies,
-    anonymous_headers, auth_headers, chapter_content_urls, chapter_list_body, chapter_list_url,
-    chapter_markdown, confirm_url, login_info_url, login_uid_url, parse_chapter_body,
-    parse_chapters, parse_login_info, parse_login_uid, parse_shelf, parse_user_name, reader_url,
-    shelf_url, site_url, unauthorized, user_info_url,
+    Chapter, ChapterText, LOGIN_POLL_MS, LoginUpdate, Prefs, READ_TIMEOUT_MS, Session,
+    absorb_cookies, anonymous_headers, auth_headers, book_info_url, book_progress_url,
+    bookmark_list_urls, chapter_list_body, chapter_list_urls, chapter_markdown, chapter_shard_body,
+    chapter_shard_url, confirm_url, extract_cookies, is_renewal_dead, legacy_chapter_urls,
+    login_info_url, login_uid_url, notes_markdown, parse_book_info, parse_book_progress,
+    parse_chapter_body, parse_chapters, parse_login_info, parse_login_uid, parse_notes,
+    parse_plain_chapter, parse_search_results, parse_shelf, parse_user_name, reader_url,
+    renewal_body, renewal_succeeded, renewal_url, review_list_urls, search_books_url,
+    shelf_add_body, shelf_add_url, shelf_urls, site_url, unauthorized, user_info_urls, valid_id,
 };
+use crate::crypto::{decode_shard, verify_shard};
 use crate::qr;
 
 const VIEW: &str = "weread";
 const SESSION_KEY: &str = "session";
 const LOGIN_KEY: &str = "login.uid";
+const LOGIN_COOKIES_KEY: &str = "login.cookies";
 const PREFS_KEY: &str = "prefs";
 const PROGRESS_PREFIX: &str = "progress.";
+const SCROLL_PREFIX: &str = "scroll.";
+const CLOUD_PREFIX: &str = "cloud.";
 const READING_KEY: &str = "reading";
+const CACHE_CHAPTER_PREFIX: &str = "cache.ch.";
+const CACHE_INDEX_KEY: &str = "cache.index";
+const CACHE_TOC_PREFIX: &str = "cache.toc.";
+const CACHE_FORMAT_PREFIX: &str = "cache.fmt.";
+const MAX_CACHED_CHAPTERS: usize = 40;
 
 #[derive(Default)]
 pub struct Weread;
@@ -41,17 +60,71 @@ impl Plugin for Weread {
                 Ok(None)
             }
             "open-site" => {
-                host::open_url(site_url())?;
+                let url = stored_reading()
+                    .ok()
+                    .and_then(|cursor| {
+                        cursor
+                            .get("bookId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .and_then(|book_id| reader_url(book_id).ok())
+                    })
+                    .unwrap_or_else(|| site_url().to_string());
+                host::open_url(&url)?;
                 Ok(None)
+            }
+            "refresh-shelf" => {
+                host::reveal_view(VIEW)?;
+                let _ = host::post_view_message(
+                    VIEW,
+                    &json!({"type": "command-refresh-shelf"}).to_string(),
+                );
+                Ok(None)
+            }
+            "toggle-disguise" => {
+                let mut prefs = load_prefs();
+                prefs.disguise = !prefs.disguise;
+                save_prefs_value(&prefs).map_err(Error::Failed)?;
+                let name = load_session()
+                    .ok()
+                    .flatten()
+                    .map(|s| s.name)
+                    .unwrap_or_default();
+                touch_status(&name, &prefs);
+                let _ = host::post_view_message(
+                    VIEW,
+                    &json!({"type": "prefs", "prefs": prefs}).to_string(),
+                );
+                Ok(None)
+            }
+            "import-cookie" => {
+                let Some(raw) = host::input("粘贴从浏览器复制的微信读书 Cookie（含 wr_vid 和 wr_skey）", None)? else {
+                    return Ok(None);
+                };
+                match login_with_cookie(&raw) {
+                    Ok(reply) => {
+                        let _ = host::reveal_view(VIEW);
+                        let _ = host::post_view_message(VIEW, &reply.to_string());
+                        host::notify(
+                            NotificationLevel::Info,
+                            "微信读书",
+                            "Cookie 登录成功，书架已就绪。",
+                        );
+                        Ok(None)
+                    }
+                    Err(msg) => Err(Error::Invalid(msg)),
+                }
             }
             "logout" => {
                 clear_session()?;
+                let prefs = load_prefs();
+                touch_status("", &prefs);
                 host::notify(
-                    openidea_plugin::NotificationLevel::Info,
+                    NotificationLevel::Info,
                     "微信读书",
-                    "已退出。下次打开侧边栏时重新扫码。",
+                    "已退出。下次打开侧边栏时重新扫码或导入 Cookie。",
                 );
-                let _ = host::post_view_message(VIEW, &json!({"type":"logged-out"}).to_string());
+                let _ = host::post_view_message(VIEW, &json!({"type": "logged-out"}).to_string());
                 Ok(None)
             }
             "read-here" => {
@@ -65,7 +138,8 @@ impl Plugin for Weread {
                 if book_id.is_empty() || uid == 0 {
                     return Err(Error::Invalid("先在侧边栏打开一章".into()));
                 }
-                let session = load_session()?.ok_or_else(|| Error::Invalid("还没有登录".into()))?;
+                let mut session =
+                    load_session()?.ok_or_else(|| Error::Invalid("还没有登录".into()))?;
                 let title = cursor
                     .get("title")
                     .and_then(Value::as_str)
@@ -75,7 +149,23 @@ impl Plugin for Weread {
                     .and_then(Value::as_str)
                     .unwrap_or("微信读书");
                 let author = cursor.get("author").and_then(Value::as_str).unwrap_or("");
-                open_editor(&session, book_id, uid, book_title, author, title)?;
+                open_editor(&mut session, book_id, uid, book_title, author, title)?;
+                Ok(None)
+            }
+            "export-notes" => {
+                let cursor = stored_reading()?;
+                let book_id = cursor.get("bookId").and_then(Value::as_str).unwrap_or("");
+                if book_id.is_empty() {
+                    return Err(Error::Invalid("先在侧边栏打开一本书".into()));
+                }
+                let mut session =
+                    load_session()?.ok_or_else(|| Error::Invalid("还没有登录".into()))?;
+                let book_title = cursor
+                    .get("bookTitle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("微信读书");
+                let author = cursor.get("author").and_then(Value::as_str).unwrap_or("");
+                open_notes_editor(&mut session, book_id, book_title, author)?;
                 Ok(None)
             }
             _ => Err(Error::NotFound(id.into())),
@@ -100,10 +190,16 @@ impl Views for Weread {
         if view != VIEW {
             return Ok(());
         }
-        let reply = match dispatch(&text) {
+        let req_id = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("reqId").cloned());
+        let mut reply = match dispatch(&text) {
             Ok(value) => value,
-            Err(err) => json!({"type":"error","message": err.to_string()}),
+            Err(err) => json!({"type": "error", "message": err}),
         };
+        if let (Some(id), Some(obj)) = (req_id, reply.as_object_mut()) {
+            obj.insert("reqId".into(), id);
+        }
         host::post_view_message(VIEW, &reply.to_string())
     }
 }
@@ -116,58 +212,106 @@ fn dispatch(text: &str) -> Result<Value, String> {
         "hello" => hello(),
         "start-login" => start_login(),
         "poll" => poll(request.get("otp").and_then(Value::as_str)),
+        "login-cookie" => login_with_cookie(
+            request
+                .get("cookie")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ),
         "logout" => {
             clear_session().map_err(|err| err.to_string())?;
-            Ok(json!({"type":"logged-out"}))
+            let prefs = load_prefs();
+            touch_status("", &prefs);
+            Ok(json!({"type": "logged-out"}))
         }
         "shelf" => shelf(),
-        "book" => book(request.get("bookId").and_then(Value::as_str).unwrap_or("")),
-        "chapter" => chapter(
+        "book" => book(
             request.get("bookId").and_then(Value::as_str).unwrap_or(""),
-            request
-                .get("chapterUid")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(0),
+            request.get("force").and_then(Value::as_bool).unwrap_or(false),
         ),
+        "chapter" => chapter(&request),
+        "save-scroll" => save_scroll(&request),
+        "notes" => notes(request.get("bookId").and_then(Value::as_str).unwrap_or("")),
+        "export-notes" => export_notes(&request),
+        "search-books" => search_books(
+            request.get("keyword").and_then(Value::as_str).unwrap_or(""),
+            request
+                .get("maxIdx")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+        ),
+        "add-shelf" => add_shelf(request.get("bookId").and_then(Value::as_str).unwrap_or("")),
         "open-external" => open_external(request.get("bookId").and_then(Value::as_str)),
         "read-in-editor" => read_in_editor(&request),
         "save-prefs" => save_prefs(&request),
+        "clear-cache" => clear_cache(),
         _ => Err("不认识的操作".into()),
     }
 }
 
 fn hello() -> Result<Value, String> {
     let prefs = load_prefs();
+    let last_reading = stored_reading().ok();
     let Some(mut session) = load_session().map_err(|err| err.to_string())? else {
-        touch_status("");
-        return Ok(json!({"type":"hello","loggedIn": false, "prefs": prefs}));
+        touch_status("", &prefs);
+        return Ok(json!({
+            "type": "hello",
+            "loggedIn": false,
+            "prefs": prefs,
+            "lastReading": Value::Null,
+        }));
     };
-    match refresh_name(&mut session) {
+    match verify_or_renew_session(&mut session) {
         Ok(true) => {
-            touch_status(&session.name);
-            Ok(json!({"type":"hello","loggedIn": true, "name": session.name, "prefs": prefs}))
+            touch_status(&session.name, &prefs);
+            Ok(json!({
+                "type": "hello",
+                "loggedIn": true,
+                "name": session.name,
+                "hasRefreshToken": session.has_refresh_token(),
+                "prefs": prefs,
+                "lastReading": last_reading,
+            }))
         }
         Ok(false) => {
             clear_session().ok();
-            touch_status("");
-            Ok(
-                json!({"type":"hello","loggedIn": false, "prefs": prefs, "message": "登录已失效，请重新扫码"}),
-            )
+            touch_status("", &prefs);
+            Ok(json!({
+                "type": "hello",
+                "loggedIn": false,
+                "prefs": prefs,
+                "lastReading": Value::Null,
+                "message": "登录已失效，请重新扫码或导入 Cookie",
+            }))
         }
         Err(err) => {
-            touch_status(&session.name);
-            Ok(
-                json!({"type":"hello","loggedIn": true, "name": session.name, "prefs": prefs, "message": err}),
-            )
+            touch_status(&session.name, &prefs);
+            Ok(json!({
+                "type": "hello",
+                "loggedIn": true,
+                "name": session.name,
+                "hasRefreshToken": session.has_refresh_token(),
+                "prefs": prefs,
+                "lastReading": last_reading,
+                "message": err,
+            }))
         }
     }
 }
 
 fn start_login() -> Result<Value, String> {
-    let response = fetch(login_uid_url(), None, LOGIN_POLL_MS)?;
+    let (status, response, headers) = fetch_raw(login_uid_url(), None, None, LOGIN_POLL_MS)?;
+    if status >= 400 {
+        return Err(format!("获取二维码失败（HTTP {status}）"));
+    }
     let uid = parse_login_uid(&response)?;
     host::storage::set(LOGIN_KEY, &uid).map_err(|err| err.to_string())?;
+    let login_cookies = extract_cookies(&headers);
+    if !login_cookies.is_empty()
+        && let Ok(raw) = serde_json::to_string(&login_cookies)
+    {
+        let _ = host::storage::set(LOGIN_COOKIES_KEY, &raw);
+    }
     let svg = qr::svg(&confirm_url(&uid)?)?;
     Ok(json!({
         "type": "qr",
@@ -180,104 +324,387 @@ fn poll(otp: Option<&str>) -> Result<Value, String> {
     let Some(uid) = host::storage::get(LOGIN_KEY).map_err(|err| err.to_string())? else {
         return Err("请先刷新二维码".into());
     };
-    let url = login_info_url(&uid, otp)?;
-    let response = match fetch(&url, None, LOGIN_POLL_MS) {
-        Ok(body) => body,
-        Err(err) if is_timeout(&err) => return Ok(json!({"type":"pending","hint":"还在等扫码"})),
-        Err(err) => return Err(err),
+    let mut temp_cookies = load_login_cookies();
+    let cookie_header = if temp_cookies.is_empty() {
+        None
+    } else {
+        Some(
+            temp_cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     };
+    let url = login_info_url(&uid, otp)?;
+    let (status, response, headers) =
+        match fetch_raw(&url, None, cookie_header.as_deref(), LOGIN_POLL_MS) {
+            Ok(res) => res,
+            Err(err) if is_timeout(&err) => {
+                return Ok(json!({"type": "pending", "hint": "等待手机扫码确认…"}));
+            }
+            Err(err) => return Err(err),
+        };
+    for (k, v) in extract_cookies(&headers) {
+        temp_cookies.insert(k, v);
+    }
+    if !temp_cookies.is_empty()
+        && let Ok(raw) = serde_json::to_string(&temp_cookies)
+    {
+        let _ = host::storage::set(LOGIN_COOKIES_KEY, &raw);
+    }
+
+    if status == 401 || status == 403 {
+        // WeChat Read occasionally gates anonymous QR polling with 401/-2013.
+        return Ok(json!({
+            "type": "qr-blocked",
+            "hint": "微信读书扫码接口返回鉴权受限（HTTP 401），建议使用下方「导入 Cookie」登录。"
+        }));
+    }
+    if status >= 400 {
+        return Err(format!("登录轮询失败（HTTP {status}）"));
+    }
     if response.trim().is_empty() {
-        return Ok(json!({"type":"pending","hint":"还在等扫码"}));
+        return Ok(json!({"type": "pending", "hint": "等待手机扫码确认…"}));
     }
     match parse_login_info(&response)? {
         LoginUpdate::Success(mut session) => {
+            for (k, v) in temp_cookies {
+                session.cookies.entry(k).or_insert(v);
+            }
+            absorb_cookies(&mut session, &headers);
             let _ = refresh_name(&mut session);
             save_session(&session)?;
-            host::storage::delete(LOGIN_KEY).map_err(|err| err.to_string())?;
-            Ok(json!({"type":"logged-in","name": session.name}))
+            let _ = host::storage::delete(LOGIN_KEY);
+            let _ = host::storage::delete(LOGIN_COOKIES_KEY);
+            let prefs = load_prefs();
+            touch_status(&session.name, &prefs);
+            Ok(json!({
+                "type": "logged-in",
+                "name": session.name,
+                "hasRefreshToken": session.has_refresh_token(),
+            }))
         }
-        LoginUpdate::NeedOtp => Ok(json!({"type":"need-otp","hint":"微信读书要求输入验证码"})),
+        LoginUpdate::NeedOtp => Ok(json!({"type": "need-otp", "hint": "微信读书要求输入验证码"})),
         LoginUpdate::Expired => {
-            host::storage::delete(LOGIN_KEY).map_err(|err| err.to_string())?;
-            Ok(json!({"type":"expired","hint":"二维码已失效，请刷新"}))
+            let _ = host::storage::delete(LOGIN_KEY);
+            let _ = host::storage::delete(LOGIN_COOKIES_KEY);
+            Ok(json!({"type": "expired", "hint": "二维码已失效，正在自动刷新…"}))
         }
-        LoginUpdate::OtpRejected => Ok(json!({"type":"need-otp","hint":"验证码不正确，请重试"})),
+        LoginUpdate::OtpRejected => {
+            Ok(json!({"type": "need-otp", "hint": "验证码不正确，请重试"}))
+        }
         LoginUpdate::Rejected(message) => Err(message),
+    }
+}
+
+fn login_with_cookie(raw: &str) -> Result<Value, String> {
+    let mut session = Session::from_cookie_string(raw)?;
+    match verify_or_renew_session(&mut session) {
+        Ok(true) => {
+            save_session(&session)?;
+            let _ = host::storage::delete(LOGIN_KEY);
+            let _ = host::storage::delete(LOGIN_COOKIES_KEY);
+            let prefs = load_prefs();
+            touch_status(&session.name, &prefs);
+            Ok(json!({
+                "type": "logged-in",
+                "name": session.name,
+                "hasRefreshToken": session.has_refresh_token(),
+            }))
+        }
+        Ok(false) => Err("Cookie 已失效或未登录，请先在浏览器打开微信读书确认已登录后重新复制".into()),
+        Err(err) => Err(err),
     }
 }
 
 fn shelf() -> Result<Value, String> {
     let mut session = require_session()?;
-    let (status, body, headers) = fetch_raw(shelf_url(), Some(&session), READ_TIMEOUT_MS)?;
-    absorb_cookies(&mut session, &headers);
-    save_session(&session)?;
-    if unauthorized(status, &body) {
-        clear_session().ok();
-        return Err("登录已失效，请重新扫码".into());
-    }
-    if status >= 400 {
-        return Err(format!("书架请求失败（HTTP {status}）"));
-    }
-    let books = parse_shelf(&body)?;
-    let books = books
-        .into_iter()
-        .map(|book| {
-            json!({
-                "id": book.id,
-                "title": book.title,
-                "author": book.author,
-                "progress": book.progress,
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(json!({"type":"shelf","books": books}))
-}
+    let body = fetch_shelf_body(&mut session)?;
+    let shelf_data = parse_shelf(&body)?;
 
-fn book(book_id: &str) -> Result<Value, String> {
-    let mut session = require_session()?;
-    let body_text = chapter_list_body(book_id)?;
-    let mut request = HttpRequest::post(chapter_list_url(), body_text.into_bytes());
-    for (name, value) in auth_headers(&session) {
-        request = request.header(&name, &value);
+    // Remember book formats and cloud chapter cursors for faster opens.
+    for book in &shelf_data.books {
+        if let Some(fmt) = book.format.as_deref().filter(|s| !s.is_empty()) {
+            let _ = host::storage::set(&format!("{CACHE_FORMAT_PREFIX}{}", book.id), fmt);
+        }
+        if let Some(uid) = book.cloud_chapter_uid {
+            let _ = host::storage::set(&format!("{CLOUD_PREFIX}{}", book.id), &uid.to_string());
+        }
     }
-    request = request.header("Content-Type", "application/json");
-    request.timeout_ms = Some(READ_TIMEOUT_MS);
-    let response = host::fetch(&request).map_err(|err| friendly_net(err.to_string()))?;
-    absorb_cookies(&mut session, &response.headers);
-    save_session(&session)?;
-    let text = response.text();
-    if unauthorized(response.status, &text) {
-        clear_session().ok();
-        return Err("登录已失效，请重新扫码".into());
-    }
-    let chapters = parse_chapters(&text)?;
-    if chapters.is_empty() {
-        return Err("这本书没有可读的章节目录".into());
-    }
-    let resume = resume_uid(book_id, &chapters);
+
+    let last_reading = stored_reading().ok();
     Ok(json!({
-        "type": "book",
-        "bookId": book_id,
-        "chapters": chapters.iter().map(|chapter| json!({
-            "uid": chapter.uid,
-            "title": chapter.title,
-            "level": chapter.level,
-        })).collect::<Vec<_>>(),
-        "resumeUid": resume,
+        "type": "shelf",
+        "books": shelf_data.books,
+        "archives": shelf_data.archives,
+        "lastReadBookId": shelf_data.last_read_book_id,
+        "lastReading": last_reading,
     }))
 }
 
-fn chapter(book_id: &str, uid: u32) -> Result<Value, String> {
-    let (_session, text) = read_chapter(book_id, uid)?;
+fn fetch_shelf_body(session: &mut Session) -> Result<String, String> {
+    let mut renewed = false;
+    loop {
+        let mut last_error = "书架读取失败".to_string();
+        let mut saw_unauth = false;
+        for url in shelf_urls() {
+            let (status, body, headers) = fetch_raw(url, Some(session), None, READ_TIMEOUT_MS)?;
+            absorb_cookies(session, &headers);
+            save_session(session)?;
+            if unauthorized(status, &body) {
+                saw_unauth = true;
+                continue;
+            }
+            if status >= 400 {
+                last_error = format!("书架请求失败（HTTP {status}）");
+                continue;
+            }
+            return Ok(body);
+        }
+        if saw_unauth {
+            if !renewed && try_renew_session(session) {
+                renewed = true;
+                continue;
+            }
+            clear_session().ok();
+            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+        }
+        return Err(last_error);
+    }
+}
+
+fn book(book_id: &str, force: bool) -> Result<Value, String> {
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    let mut session = require_session()?;
+    let cached_toc = load_cached_toc(book_id);
+
+    let (chapters, from_cache) = if !force && let Some(list) = cached_toc.clone() {
+        // Still try refreshing from network, falling back to cache on transient error.
+        match fetch_chapters_online(&mut session, book_id) {
+            Ok(fresh) if !fresh.is_empty() => {
+                save_cached_toc(book_id, &fresh);
+                (fresh, false)
+            }
+            Ok(_) => (list, true),
+            Err(err) if err.contains("登录已失效") => return Err(err),
+            Err(_) => (list, true),
+        }
+    } else {
+        match fetch_chapters_online(&mut session, book_id) {
+            Ok(fresh) if !fresh.is_empty() => {
+                save_cached_toc(book_id, &fresh);
+                (fresh, false)
+            }
+            Ok(_) => {
+                if let Some(list) = cached_toc {
+                    (list, true)
+                } else {
+                    return Err("这本书没有可读的章节目录".into());
+                }
+            }
+            Err(err) => {
+                if !err.contains("登录已失效")
+                    && let Some(list) = cached_toc
+                {
+                    (list, true)
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    // Best-effort cloud progress check so users resume across phone & IDE.
+    let cloud_uid = fetch_cloud_progress(&mut session, book_id)
+        .and_then(|p| p.chapter_uid)
+        .or_else(|| {
+            host::storage::get(&format!("{CLOUD_PREFIX}{book_id}"))
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<u32>().ok())
+        })
+        .filter(|uid| chapters.iter().any(|ch| ch.uid == *uid));
+
+    let local_uid = host::storage::get(&format!("{PROGRESS_PREFIX}{book_id}"))
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|uid| chapters.iter().any(|ch| ch.uid == *uid));
+
+    let resume = local_uid
+        .or(cloud_uid)
+        .or_else(|| chapters.first().map(|c| c.uid))
+        .unwrap_or(0);
+    let scroll_ratio = load_scroll_ratio(book_id, resume);
+
+    Ok(json!({
+        "type": "book",
+        "bookId": book_id,
+        "chapters": chapters,
+        "resumeUid": resume,
+        "cloudChapterUid": cloud_uid,
+        "scrollRatio": scroll_ratio,
+        "fromCache": from_cache,
+    }))
+}
+
+fn fetch_chapters_online(session: &mut Session, book_id: &str) -> Result<Vec<Chapter>, String> {
+    let body_text = chapter_list_body(book_id)?;
+    let mut renewed = false;
+    loop {
+        let mut last_error = "目录读取失败".to_string();
+        let mut saw_unauth = false;
+        for url in chapter_list_urls() {
+            let (status, text, headers) =
+                post_raw(url, body_text.as_bytes(), session, READ_TIMEOUT_MS)?;
+            absorb_cookies(session, &headers);
+            save_session(session)?;
+            if unauthorized(status, &text) {
+                saw_unauth = true;
+                continue;
+            }
+            if status >= 400 {
+                last_error = format!("目录请求失败（HTTP {status}）");
+                continue;
+            }
+            match parse_chapters(&text) {
+                Ok(chapters) if !chapters.is_empty() => return Ok(chapters),
+                Ok(_) => {
+                    last_error = "这本书没有可读的章节目录".into();
+                }
+                Err(err) => {
+                    last_error = err;
+                }
+            }
+        }
+        if saw_unauth {
+            if !renewed && try_renew_session(session) {
+                renewed = true;
+                continue;
+            }
+            clear_session().ok();
+            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+        }
+        return Err(last_error);
+    }
+}
+
+fn fetch_cloud_progress(session: &mut Session, book_id: &str) -> Option<crate::client::CloudProgress> {
+    let url = book_progress_url(book_id).ok()?;
+    let (status, body, headers) = fetch_raw(&url, Some(session), None, 3_000).ok()?;
+    absorb_cookies(session, &headers);
+    let _ = save_session(session);
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let progress = parse_book_progress(&body)?;
+    if let Some(uid) = progress.chapter_uid {
+        let _ = host::storage::set(&format!("{CLOUD_PREFIX}{book_id}"), &uid.to_string());
+    }
+    Some(progress)
+}
+
+fn chapter(request: &Value) -> Result<Value, String> {
+    let book_id = request.get("bookId").and_then(Value::as_str).unwrap_or("");
+    let uid = request
+        .get("chapterUid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let force = request
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut session = require_session()?;
+    let (text, from_cache) = read_chapter_with(&mut session, book_id, uid, force)?;
     remember_progress(book_id, uid)?;
+
+    // Always update READING_KEY so `read-here` and `export-notes` commands work immediately.
+    let existing = stored_reading().ok();
+    let book_title = request
+        .get("bookTitle")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            existing
+                .as_ref()
+                .filter(|c| c.get("bookId").and_then(Value::as_str) == Some(book_id))
+                .and_then(|c| c.get("bookTitle").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "微信读书".into());
+    let author = request
+        .get("author")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            existing
+                .as_ref()
+                .filter(|c| c.get("bookId").and_then(Value::as_str) == Some(book_id))
+                .and_then(|c| c.get("author").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_default();
+    let title = request
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            load_cached_toc(book_id)
+                .and_then(|toc| toc.into_iter().find(|c| c.uid == uid).map(|c| c.title))
+        })
+        .unwrap_or_else(|| format!("第 {uid} 章"));
+    save_reading_cursor(book_id, uid, &book_title, &author, &title);
+
+    let scroll_ratio = load_scroll_ratio(book_id, uid);
     Ok(json!({
         "type": "chapter",
         "bookId": book_id,
         "chapterUid": uid,
         "paragraphs": text.paragraphs,
+        "blocks": text.blocks,
         "encrypted": text.encrypted,
         "truncated": text.truncated,
+        "fromCache": from_cache,
+        "scrollRatio": scroll_ratio,
     }))
+}
+
+fn save_scroll(request: &Value) -> Result<Value, String> {
+    let book_id = request.get("bookId").and_then(Value::as_str).unwrap_or("");
+    let uid = request
+        .get("chapterUid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let ratio = request
+        .get("ratio")
+        .and_then(Value::as_u64)
+        .map(|n| n.min(1000) as u32)
+        .unwrap_or(0);
+    if valid_id(book_id) && uid > 0 {
+        let _ = host::storage::set(&format!("{SCROLL_PREFIX}{book_id}"), &format!("{uid}:{ratio}"));
+    }
+    Ok(json!({"type": "scroll-saved"}))
+}
+
+fn load_scroll_ratio(book_id: &str, uid: u32) -> u32 {
+    let Ok(Some(raw)) = host::storage::get(&format!("{SCROLL_PREFIX}{book_id}")) else {
+        return 0;
+    };
+    let Some((saved_uid, ratio)) = raw.split_once(':') else {
+        return 0;
+    };
+    if saved_uid.parse::<u32>().ok() == Some(uid) {
+        ratio.parse::<u32>().unwrap_or(0).min(1000)
+    } else {
+        0
+    }
 }
 
 fn read_in_editor(request: &Value) -> Result<Value, String> {
@@ -296,24 +723,24 @@ fn read_in_editor(request: &Value) -> Result<Value, String> {
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("本章");
-    let session = require_session()?;
-    open_editor(&session, book_id, uid, book_title, author, title)?;
-    Ok(json!({"type":"editor-opened"}))
+    let mut session = require_session()?;
+    open_editor(&mut session, book_id, uid, book_title, author, title)?;
+    Ok(json!({"type": "editor-opened"}))
 }
 
 fn open_editor(
-    session: &Session,
+    session: &mut Session,
     book_id: &str,
     uid: u32,
     book_title: &str,
     author: &str,
     title: &str,
 ) -> Result<(), String> {
-    let (_session, text) = read_chapter_with(session, book_id, uid)?;
-    if text.encrypted {
-        return Err("这一章是加密排版，请用浏览器打开微信读书阅读".into());
+    let (text, _from_cache) = read_chapter_with(session, book_id, uid, false)?;
+    if text.encrypted || text.paragraphs.is_empty() {
+        return Err("这一章是加密或付费试读排版，请用浏览器打开微信读书阅读".into());
     }
-    let markdown = chapter_markdown(book_title, author, title, &text.paragraphs);
+    let markdown = chapter_markdown(book_title, author, title, &text);
     let tab_title = format!("{book_title} · {title}");
     host::open_content_tab(&ContentTab {
         key: format!("weread-{book_id}-{uid}"),
@@ -325,48 +752,345 @@ fn open_editor(
         actions: Vec::new(),
     })
     .map_err(|err| err.to_string())?;
-    let cursor = json!({
-        "bookId": book_id,
-        "chapterUid": uid,
-        "title": title,
-        "bookTitle": book_title,
-        "author": author,
-    });
-    host::storage::set(READING_KEY, &cursor.to_string()).map_err(|err| err.to_string())?;
+    save_reading_cursor(book_id, uid, book_title, author, title);
     Ok(())
 }
 
-fn read_chapter(book_id: &str, uid: u32) -> Result<(Session, crate::client::ChapterText), String> {
-    let session = require_session()?;
-    read_chapter_with(&session, book_id, uid)
+fn notes(book_id: &str) -> Result<Value, String> {
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    let mut session = require_session()?;
+    let list = fetch_book_notes(&mut session, book_id)?;
+    Ok(json!({
+        "type": "notes",
+        "bookId": book_id,
+        "notes": list,
+    }))
+}
+
+fn export_notes(request: &Value) -> Result<Value, String> {
+    let book_id = request.get("bookId").and_then(Value::as_str).unwrap_or("");
+    let book_title = request
+        .get("bookTitle")
+        .and_then(Value::as_str)
+        .unwrap_or("微信读书");
+    let author = request.get("author").and_then(Value::as_str).unwrap_or("");
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    let mut session = require_session()?;
+    open_notes_editor(&mut session, book_id, book_title, author)?;
+    Ok(json!({"type": "notes-exported"}))
+}
+
+fn open_notes_editor(
+    session: &mut Session,
+    book_id: &str,
+    book_title: &str,
+    author: &str,
+) -> Result<(), String> {
+    let list = fetch_book_notes(session, book_id)?;
+    let markdown = notes_markdown(book_title, author, &list);
+    let tab_title = format!("{book_title} · 读书笔记");
+    host::open_content_tab(&ContentTab {
+        key: format!("weread-notes-{book_id}"),
+        title: tab_title.chars().take(80).collect(),
+        file_name: Some("notes.md".into()),
+        language: Some("markdown".into()),
+        content: markdown,
+        read_only: true,
+        actions: Vec::new(),
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+fn fetch_book_notes(
+    session: &mut Session,
+    book_id: &str,
+) -> Result<Vec<crate::client::BookNote>, String> {
+    let task = host::begin_task("微信读书: 读取笔记", false);
+    task.report(0, Some(2), Some("正在拉取划线…"));
+    let bookmarks = fetch_first_ok_get(session, &bookmark_list_urls(book_id)?)?;
+    task.report(1, Some(2), Some("正在拉取想法…"));
+    let reviews = fetch_first_ok_get(session, &review_list_urls(book_id)?)?;
+    let chapters = load_cached_toc(book_id).unwrap_or_default();
+    Ok(parse_notes(bookmarks.as_deref(), reviews.as_deref(), &chapters))
+}
+
+fn fetch_first_ok_get(session: &mut Session, urls: &[String]) -> Result<Option<String>, String> {
+    let mut renewed = false;
+    loop {
+        let mut saw_unauth = false;
+        for url in urls {
+            let Ok((status, body, headers)) = fetch_raw(url, Some(session), None, READ_TIMEOUT_MS)
+            else {
+                continue;
+            };
+            absorb_cookies(session, &headers);
+            let _ = save_session(session);
+            if unauthorized(status, &body) {
+                saw_unauth = true;
+                continue;
+            }
+            if (200..300).contains(&status) {
+                return Ok(Some(body));
+            }
+        }
+        if saw_unauth {
+            if !renewed && try_renew_session(session) {
+                renewed = true;
+                continue;
+            }
+            clear_session().ok();
+            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+        }
+        return Ok(None);
+    }
+}
+
+fn search_books(keyword: &str, max_idx: usize) -> Result<Value, String> {
+    let url = search_books_url(keyword, max_idx, 20)?;
+    let session = load_session().ok().flatten();
+    let (status, body, _) = fetch_raw(&url, session.as_ref(), None, READ_TIMEOUT_MS)?;
+    if status >= 400 {
+        return Err(format!("搜索失败（HTTP {status}）"));
+    }
+    let page = parse_search_results(&body, max_idx)?;
+    Ok(json!({
+        "type": "search-results",
+        "keyword": keyword.trim(),
+        "books": page.books,
+        "totalCount": page.total_count,
+        "hasMore": page.has_more,
+        "nextMaxIdx": page.next_max_idx,
+    }))
+}
+
+fn add_shelf(book_id: &str) -> Result<Value, String> {
+    let body_text = shelf_add_body(book_id)?;
+    let mut session = require_session()?;
+    let mut renewed = false;
+    loop {
+        let (status, text, headers) =
+            post_raw(shelf_add_url(), body_text.as_bytes(), &session, READ_TIMEOUT_MS)?;
+        absorb_cookies(&mut session, &headers);
+        save_session(&session)?;
+        if unauthorized(status, &text) {
+            if !renewed && try_renew_session(&mut session) {
+                renewed = true;
+                continue;
+            }
+            clear_session().ok();
+            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+        }
+        if status >= 400 {
+            return Err(format!("加入书架失败（HTTP {status}）"));
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&text)
+            && let Some(code) = val
+                .get("errCode")
+                .or_else(|| val.get("errcode"))
+                .and_then(Value::as_i64)
+            && code != 0
+        {
+            let msg = val
+                .get("errMsg")
+                .and_then(Value::as_str)
+                .unwrap_or("加入书架被拒绝");
+            return Err(msg.to_string());
+        }
+        return Ok(json!({"type": "added-shelf", "bookId": book_id}));
+    }
 }
 
 fn read_chapter_with(
-    session: &Session,
+    session: &mut Session,
     book_id: &str,
     uid: u32,
-) -> Result<(Session, crate::client::ChapterText), String> {
-    let mut session = session.clone();
-    let mut last_error = "这一章没有打开".to_string();
-    for url in chapter_content_urls(book_id, uid)? {
-        let (status, body, headers) = fetch_raw(&url, Some(&session), READ_TIMEOUT_MS)?;
-        absorb_cookies(&mut session, &headers);
-        save_session(&session)?;
+    force: bool,
+) -> Result<(ChapterText, bool), String> {
+    if !valid_id(book_id) || uid == 0 {
+        return Err("章节编号无效".into());
+    }
+    if !force && let Some(cached) = load_cached_chapter(book_id, uid) {
+        return Ok((cached, true));
+    }
+
+    let task = host::begin_task("微信读书: 加载章节", false);
+    let mut renewed = false;
+
+    loop {
+        task.report(0, Some(4), Some("正在获取图书格式…"));
+        let format = match resolve_book_format(session, book_id) {
+            Ok(fmt) => fmt,
+            Err(FormatError::Unauthorized) => {
+                if !renewed && try_renew_session(session) {
+                    renewed = true;
+                    continue;
+                }
+                clear_session().ok();
+                return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            }
+            Err(FormatError::Unknown) => None,
+        };
+
+        if let Some(fmt) = format.as_deref() {
+            task.report(1, Some(4), Some("正在拉取章节正文…"));
+            if let Some(text) = fetch_sharded_chapter(session, book_id, uid, fmt, &task) {
+                save_cached_chapter(book_id, uid, &text);
+                return Ok((text, false));
+            }
+            // Shard fetch failed: try session renewal once before giving up or falling back.
+            if !renewed && try_renew_session(session) {
+                renewed = true;
+                continue;
+            }
+        }
+
+        // Fallback to direct/legacy endpoints (supports plain JSON/HTML responses and mocks).
+        task.report(3, Some(4), Some("尝试备用正文接口…"));
+        if let Some(result) = fetch_legacy_chapter(session, book_id, uid)? {
+            if !result.encrypted && !result.paragraphs.is_empty() {
+                save_cached_chapter(book_id, uid, &result);
+            }
+            return Ok((result, false));
+        }
+
+        // If we had a known format and shards failed even after renewal, check if session died.
+        if !matches!(verify_or_renew_session(session), Ok(true)) {
+            clear_session().ok();
+            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+        }
+
+        return Ok((
+            ChapterText {
+                paragraphs: Vec::new(),
+                blocks: Vec::new(),
+                encrypted: true,
+                truncated: false,
+            },
+            false,
+        ));
+    }
+}
+
+enum FormatError {
+    Unauthorized,
+    Unknown,
+}
+
+fn resolve_book_format(session: &mut Session, book_id: &str) -> Result<Option<String>, FormatError> {
+    let cache_key = format!("{CACHE_FORMAT_PREFIX}{book_id}");
+    if let Ok(Some(cached)) = host::storage::get(&cache_key)
+        && matches!(cached.as_str(), "epub" | "pdf" | "txt")
+    {
+        return Ok(Some(cached));
+    }
+    let url = book_info_url(book_id).map_err(|_| FormatError::Unknown)?;
+    let (status, body, headers) =
+        fetch_raw(&url, Some(session), None, READ_TIMEOUT_MS).map_err(|_| FormatError::Unknown)?;
+    absorb_cookies(session, &headers);
+    let _ = save_session(session);
+    if unauthorized(status, &body) {
+        return Err(FormatError::Unauthorized);
+    }
+    let info = parse_book_info(&body);
+    if info.auth_error.is_some() && info.format.is_none() {
+        return Err(FormatError::Unauthorized);
+    }
+    if let Some(fmt) = info.format
+        && !fmt.is_empty()
+    {
+        let _ = host::storage::set(&cache_key, &fmt);
+        return Ok(Some(fmt));
+    }
+    Ok(None)
+}
+
+fn fetch_sharded_chapter(
+    session: &mut Session,
+    book_id: &str,
+    uid: u32,
+    format: &str,
+    task: &host::Task,
+) -> Option<ChapterText> {
+    let now = unix_now_secs();
+    if format == "epub" || format == "pdf" {
+        let mut combined = String::new();
+        for (step, shard) in ["e_0", "e_1", "e_3"].iter().enumerate() {
+            task.report((step + 1) as u32, Some(4), Some("正在解码章节分片…"));
+            let part = fetch_single_shard(session, shard, book_id, uid, 0, now, step as u32)?;
+            combined.push_str(&part);
+        }
+        let html = decode_shard(&combined);
+        if html.trim().is_empty() {
+            return None;
+        }
+        parse_chapter_body(&html).ok()
+    } else if format == "txt" {
+        task.report(1, Some(4), Some("正在解码章节文本…"));
+        let t0 = fetch_single_shard(session, "t_0", book_id, uid, 0, now, 1)?;
+        task.report(2, Some(4), Some("正在解码章节文本…"));
+        let t1 = fetch_single_shard(session, "t_1", book_id, uid, 1, now, 2)?;
+        let decoded = decode_shard(&format!("{t0}{t1}"));
+        if decoded.trim().is_empty() {
+            return None;
+        }
+        Some(parse_plain_chapter(&decoded))
+    } else {
+        None
+    }
+}
+
+fn fetch_single_shard(
+    session: &mut Session,
+    shard: &str,
+    book_id: &str,
+    uid: u32,
+    st: u8,
+    now_secs: u64,
+    salt: u32,
+) -> Option<String> {
+    let rand_n = ((now_secs as u32).wrapping_mul(31).wrapping_add(uid).wrapping_add(salt * 997))
+        % 10_000;
+    let body = chapter_shard_body(book_id, uid, st, now_secs, rand_n).ok()?;
+    let url = chapter_shard_url(shard);
+    let (status, raw, headers) =
+        post_raw(&url, body.as_bytes(), session, READ_TIMEOUT_MS).ok()?;
+    absorb_cookies(session, &headers);
+    let _ = save_session(session);
+    if !(200..400).contains(&status) || raw.is_empty() {
+        return None;
+    }
+    verify_shard(&raw).map(ToOwned::to_owned)
+}
+
+fn fetch_legacy_chapter(
+    session: &mut Session,
+    book_id: &str,
+    uid: u32,
+) -> Result<Option<ChapterText>, String> {
+    for url in legacy_chapter_urls(book_id, uid)? {
+        let Ok((status, body, headers)) = fetch_raw(&url, Some(session), None, READ_TIMEOUT_MS)
+        else {
+            continue;
+        };
+        absorb_cookies(session, &headers);
+        save_session(session)?;
         if unauthorized(status, &body) {
             clear_session().ok();
-            return Err("登录已失效，请重新扫码".into());
-        }
-        if status == 404 {
-            last_error = "章节地址不存在".into();
-            continue;
+            return Err("登录已失效，请重新扫码或导入 Cookie".into());
         }
         if status >= 400 {
-            last_error = format!("章节请求失败（HTTP {status}）");
             continue;
         }
-        return Ok((session, parse_chapter_body(&body)?));
+        if let Ok(parsed) = parse_chapter_body(&body) {
+            return Ok(Some(parsed));
+        }
     }
-    Err(last_error)
+    Ok(None)
 }
 
 fn open_external(book_id: Option<&str>) -> Result<Value, String> {
@@ -375,63 +1099,191 @@ fn open_external(book_id: Option<&str>) -> Result<Value, String> {
         None => site_url().to_string(),
     };
     host::open_url(&url).map_err(|err| err.to_string())?;
-    Ok(json!({"type":"opened","url": url}))
+    Ok(json!({"type": "opened", "url": url}))
 }
 
 fn save_prefs(request: &Value) -> Result<Value, String> {
-    let prefs = Prefs {
-        font_size: request
-            .get("fontSize")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(20),
-        paper: request
-            .get("paper")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        disguise: request
-            .get("disguise")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        disguise_title: request
-            .get("disguiseTitle")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+    let mut prefs = load_prefs();
+    if let Some(n) = request
+        .get("fontSize")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        prefs.font_size = n;
     }
-    .clamped();
+    if let Some(lh) = request.get("lineHeight").and_then(Value::as_str) {
+        prefs.line_height = lh.to_string();
+    }
+    if let Some(theme) = request.get("theme").and_then(Value::as_str) {
+        prefs.theme = theme.to_string();
+    } else if let Some(paper) = request.get("paper").and_then(Value::as_bool) {
+        prefs.theme = if paper { "paper".into() } else { "auto".into() };
+    }
+    if let Some(indent) = request.get("indent").and_then(Value::as_bool) {
+        prefs.indent = indent;
+    }
+    if let Some(disguise) = request.get("disguise").and_then(Value::as_bool) {
+        prefs.disguise = disguise;
+    }
+    if let Some(title) = request.get("disguiseTitle").and_then(Value::as_str) {
+        prefs.disguise_title = title.to_string();
+    }
+    if let Some(group) = request.get("shelfGroup").and_then(Value::as_str) {
+        prefs.shelf_group = group.to_string();
+    }
+    if let Some(sort) = request.get("shelfSort").and_then(Value::as_str) {
+        prefs.shelf_sort = sort.to_string();
+    }
+    let prefs = prefs.clamped();
+    save_prefs_value(&prefs)?;
+    let name = load_session()
+        .ok()
+        .flatten()
+        .map(|s| s.name)
+        .unwrap_or_default();
+    touch_status(&name, &prefs);
+    Ok(json!({"type": "prefs", "prefs": prefs}))
+}
+
+fn save_prefs_value(prefs: &Prefs) -> Result<(), String> {
     host::storage::set(
         PREFS_KEY,
-        &serde_json::to_string(&prefs).map_err(|err| err.to_string())?,
+        &serde_json::to_string(prefs).map_err(|err| err.to_string())?,
     )
-    .map_err(|err| err.to_string())?;
-    Ok(json!({"type":"prefs","prefs": prefs}))
+    .map_err(|err| err.to_string())
+}
+
+fn verify_or_renew_session(session: &mut Session) -> Result<bool, String> {
+    match refresh_name(session) {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            if try_renew_session(session) {
+                refresh_name(session)
+            } else {
+                Ok(false)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn try_renew_session(session: &mut Session) -> bool {
+    if !session.has_refresh_token() {
+        return false;
+    }
+    let body = renewal_body();
+    let Ok((status, text, headers)) =
+        post_raw(renewal_url(), body.as_bytes(), session, READ_TIMEOUT_MS)
+    else {
+        return false;
+    };
+    absorb_cookies(session, &headers);
+    let _ = save_session(session);
+    if is_renewal_dead(&text) {
+        return false;
+    }
+    renewal_succeeded(status, &text)
 }
 
 fn refresh_name(session: &mut Session) -> Result<bool, String> {
-    let url = user_info_url(&session.vid)?;
-    let (status, body, headers) = fetch_raw(&url, Some(session), READ_TIMEOUT_MS)?;
-    absorb_cookies(session, &headers);
-    if unauthorized(status, &body) {
+    let urls = user_info_urls(&session.vid)?;
+    let mut last_err = None;
+    let mut saw_unauth = false;
+    for url in urls {
+        match fetch_raw(&url, Some(session), None, READ_TIMEOUT_MS) {
+            Ok((status, body, headers)) => {
+                absorb_cookies(session, &headers);
+                if unauthorized(status, &body) {
+                    saw_unauth = true;
+                    continue;
+                }
+                if status >= 400 {
+                    last_err = Some(format!("用户信息获取失败（HTTP {status}）"));
+                    continue;
+                }
+                if let Some(name) = parse_user_name(&body) {
+                    session.name = name;
+                }
+                save_session(session)?;
+                return Ok(true);
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if saw_unauth {
         return Ok(false);
     }
-    if let Some(name) = parse_user_name(&body) {
-        session.name = name;
-    }
-    save_session(session)?;
-    let _ = status;
-    Ok(true)
+    Err(last_err.unwrap_or_else(|| "无法连接到微信读书".into()))
 }
 
-fn resume_uid(book_id: &str, chapters: &[Chapter]) -> u32 {
-    let key = format!("{PROGRESS_PREFIX}{book_id}");
-    if let Ok(Some(saved)) = host::storage::get(&key)
-        && let Ok(uid) = saved.parse::<u32>()
-        && chapters.iter().any(|chapter| chapter.uid == uid)
-    {
-        return uid;
+fn load_cached_chapter(book_id: &str, uid: u32) -> Option<ChapterText> {
+    let key = format!("{CACHE_CHAPTER_PREFIX}{book_id}.{uid}");
+    let raw = host::storage::get(&key).ok().flatten()?;
+    serde_json::from_str::<ChapterText>(&raw).ok()
+}
+
+fn save_cached_chapter(book_id: &str, uid: u32, text: &ChapterText) {
+    if text.encrypted || text.paragraphs.is_empty() {
+        return;
     }
-    chapters.first().map(|chapter| chapter.uid).unwrap_or(0)
+    let key = format!("{CACHE_CHAPTER_PREFIX}{book_id}.{uid}");
+    let Ok(raw) = serde_json::to_string(text) else {
+        return;
+    };
+    if host::storage::set(&key, &raw).is_err() {
+        return;
+    }
+    let mut index: Vec<String> = host::storage::get(CACHE_INDEX_KEY)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    index.retain(|entry| entry != &key);
+    index.push(key);
+    while index.len() > MAX_CACHED_CHAPTERS {
+        let oldest = index.remove(0);
+        let _ = host::storage::delete(&oldest);
+    }
+    if let Ok(encoded) = serde_json::to_string(&index) {
+        let _ = host::storage::set(CACHE_INDEX_KEY, &encoded);
+    }
+}
+
+fn load_cached_toc(book_id: &str) -> Option<Vec<Chapter>> {
+    let raw = host::storage::get(&format!("{CACHE_TOC_PREFIX}{book_id}"))
+        .ok()
+        .flatten()?;
+    serde_json::from_str::<Vec<Chapter>>(&raw)
+        .ok()
+        .filter(|list| !list.is_empty())
+}
+
+fn save_cached_toc(book_id: &str, chapters: &[Chapter]) {
+    if let Ok(raw) = serde_json::to_string(chapters) {
+        let _ = host::storage::set(&format!("{CACHE_TOC_PREFIX}{book_id}"), &raw);
+    }
+}
+
+fn clear_cache() -> Result<Value, String> {
+    let keys = host::storage::keys("cache.").map_err(|err| err.to_string())?;
+    let count = keys.len();
+    for key in keys {
+        let _ = host::storage::delete(&key);
+    }
+    Ok(json!({"type": "cache-cleared", "count": count}))
+}
+
+fn save_reading_cursor(book_id: &str, uid: u32, book_title: &str, author: &str, title: &str) {
+    let cursor = json!({
+        "bookId": book_id,
+        "chapterUid": uid,
+        "title": title,
+        "bookTitle": book_title,
+        "author": author,
+    });
+    let _ = host::storage::set(READING_KEY, &cursor.to_string());
 }
 
 fn remember_progress(book_id: &str, uid: u32) -> Result<(), String> {
@@ -456,6 +1308,14 @@ fn load_session() -> Result<Option<Session>, Error> {
     }
 }
 
+fn load_login_cookies() -> BTreeMap<String, String> {
+    host::storage::get(LOGIN_COOKIES_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
 fn save_session(session: &Session) -> Result<(), String> {
     let raw = serde_json::to_string(session).map_err(|err| err.to_string())?;
     host::storage::set(SESSION_KEY, &raw).map_err(|err| err.to_string())
@@ -464,6 +1324,7 @@ fn save_session(session: &Session) -> Result<(), String> {
 fn clear_session() -> Result<(), Error> {
     host::storage::delete(SESSION_KEY)?;
     host::storage::delete(LOGIN_KEY)?;
+    host::storage::delete(LOGIN_COOKIES_KEY)?;
     Ok(())
 }
 
@@ -483,17 +1344,14 @@ fn stored_reading() -> Result<Value, Error> {
     }
 }
 
-fn fetch(url: &str, session: Option<&Session>, timeout_ms: u32) -> Result<String, String> {
-    let (status, body, _) = fetch_raw(url, session, timeout_ms)?;
-    if status >= 400 {
-        return Err(format!("请求失败（HTTP {status}）"));
-    }
-    Ok(body)
-}
-
 type RawResponse = (u16, String, Vec<(String, String)>);
 
-fn fetch_raw(url: &str, session: Option<&Session>, timeout_ms: u32) -> Result<RawResponse, String> {
+fn fetch_raw(
+    url: &str,
+    session: Option<&Session>,
+    extra_cookie: Option<&str>,
+    timeout_ms: u32,
+) -> Result<RawResponse, String> {
     let headers = match session {
         Some(session) => auth_headers(session),
         None => anonymous_headers(),
@@ -502,9 +1360,37 @@ fn fetch_raw(url: &str, session: Option<&Session>, timeout_ms: u32) -> Result<Ra
     for (name, value) in headers {
         request = request.header(&name, &value);
     }
+    if session.is_none()
+        && let Some(cookie) = extra_cookie
+    {
+        request = request.header("Cookie", cookie);
+    }
     request.timeout_ms = Some(timeout_ms);
     let response = host::fetch(&request).map_err(|err| friendly_net(err.to_string()))?;
     Ok((response.status, response.text(), response.headers))
+}
+
+fn post_raw(
+    url: &str,
+    body: &[u8],
+    session: &Session,
+    timeout_ms: u32,
+) -> Result<RawResponse, String> {
+    let mut request = HttpRequest::post(url, body.to_vec());
+    for (name, value) in auth_headers(session) {
+        request = request.header(&name, &value);
+    }
+    request = request.header("Content-Type", "application/json");
+    request.timeout_ms = Some(timeout_ms);
+    let response = host::fetch(&request).map_err(|err| friendly_net(err.to_string()))?;
+    Ok((response.status, response.text(), response.headers))
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_735_000_000)
 }
 
 fn is_timeout(message: &str) -> bool {
@@ -520,17 +1406,19 @@ fn friendly_net(message: String) -> String {
     }
 }
 
-fn touch_status(name: &str) {
-    let text = if name.is_empty() {
-        "微信读书".into()
+fn touch_status(name: &str, prefs: &Prefs) {
+    let (text, tooltip) = if prefs.disguise {
+        (prefs.disguise_title.clone(), prefs.disguise_title.clone())
+    } else if name.is_empty() {
+        ("微信读书".into(), "打开微信读书".into())
     } else {
-        format!("微信读书 · {name}")
+        (format!("微信读书 · {name}"), "打开微信读书".into())
     };
     host::set_status_item(
         "weread",
         &StatusItem {
             text,
-            tooltip: Some("打开微信读书".into()),
+            tooltip: Some(tooltip),
             command: Some("open".into()),
         },
     );
@@ -541,6 +1429,7 @@ register_plugin!(Weread, views);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::md5_hex;
     use openidea_plugin::mock::MockHost;
     use openidea_plugin::views::ViewEvent;
 
@@ -564,49 +1453,118 @@ mod tests {
         serde_json::from_str(&raw).unwrap()
     }
 
+    fn make_shard_response(b64_payload: &str) -> Vec<u8> {
+        let mut chars: Vec<char> = b64_payload.chars().collect();
+        let len = chars.len();
+        let take = 4usize.min(len.div_ceil(10));
+        let mut bits = String::new();
+        for idx in 0..take {
+            let ch = chars[len - 1 - idx] as u32;
+            let bin = format!("{ch:b}");
+            if let Ok(base4) = u64::from_str_radix(&bin, 4) {
+                bits.push_str(&base4.to_string());
+            }
+        }
+        let modulo = len - take - 2;
+        let width = modulo.to_string().len();
+        let mut positions = Vec::new();
+        let mut i = 0;
+        while positions.len() < 10 && i + width < bits.len() {
+            positions.push(bits[i..i + width].parse::<usize>().unwrap() % modulo);
+            if i + 1 + width <= bits.len() {
+                positions.push(bits[i + 1..i + 1 + width].parse::<usize>().unwrap() % modulo);
+            }
+            i += width;
+        }
+        let mut p = 0;
+        while p + 1 < positions.len() {
+            for j in 0..=1 {
+                chars.swap(positions[p] + j, positions[p + 1] + j);
+            }
+            p += 2;
+        }
+        let mut body = String::from("Z");
+        body.extend(chars);
+        let digest = md5_hex(body.as_bytes()).to_ascii_uppercase();
+        format!("{digest}{body}").into_bytes()
+    }
+
     #[test]
     fn hello_without_a_session_asks_for_a_scan() {
         let host = installed();
-        let reply = message(&mut Weread, &host, json!({"type":"hello"}));
+        let reply = message(&mut Weread, &host, json!({"type": "hello", "reqId": 7}));
         assert_eq!(reply["loggedIn"], false);
+        assert_eq!(reply["reqId"], 7);
     }
 
     #[test]
     fn login_round_trip_stores_the_session_and_hides_the_key_from_the_page() {
         let host = installed();
         host.on_fetch(|request| {
-            let body = if request.url.contains("getLoginUid") {
-                r#"{"uid":"986ce9c3-d314-4d81-a9e5-bdd0547521fb"}"#
+            let (body, headers) = if request.url.contains("getLoginUid") {
+                (
+                    r#"{"uid":"986ce9c3-d314-4d81-a9e5-bdd0547521fb"}"#,
+                    vec![("Set-Cookie".into(), "wr_gid=111; Path=/".into())],
+                )
             } else if request.url.contains("getLoginInfo") {
-                r#"{"succeed":true,"accessToken":"secret-skey","webLoginVid":7}"#
-            } else if request.url.contains("userInfo") {
-                r#"{"name":"读者"}"#
+                (
+                    r#"{"succeed":true,"accessToken":"secret-skey","refreshToken":"rt-secret","webLoginVid":7}"#,
+                    vec![],
+                )
+            } else if request.url.contains("/web/user") {
+                (r#"{"name":"读者"}"#, vec![])
             } else {
-                "{}"
-            }
-            .as_bytes()
-            .to_vec();
+                ("{}", vec![])
+            };
             Ok(openidea_plugin::HttpResponse {
                 status: 200,
-                headers: vec![],
-                body,
+                headers,
+                body: body.as_bytes().to_vec(),
             })
         });
         let mut plugin = Weread;
-        let qr = message(&mut plugin, &host, json!({"type":"start-login"}));
+        let qr = message(&mut plugin, &host, json!({"type": "start-login"}));
         assert_eq!(qr["type"], "qr", "{qr}");
         assert!(qr["svg"].as_str().unwrap().contains("<svg"));
-        let logged = message(&mut plugin, &host, json!({"type":"poll"}));
+        let logged = message(&mut plugin, &host, json!({"type": "poll"}));
         assert_eq!(logged["type"], "logged-in");
         assert_eq!(logged["name"], "读者");
+        assert_eq!(logged["hasRefreshToken"], true);
         let raw = host
             .view_messages()
             .into_iter()
             .map(|(_, text)| text)
             .collect::<String>();
         assert!(!raw.contains("secret-skey"));
+        assert!(!raw.contains("rt-secret"));
         let stored = host::storage::get(SESSION_KEY).unwrap().unwrap();
         assert!(stored.contains("secret-skey"));
+        assert!(stored.contains("wr_gid"));
+    }
+
+    #[test]
+    fn cookie_import_logs_in_and_verifies_session() {
+        let host = installed();
+        host.on_fetch(|request| {
+            assert!(
+                request
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "Cookie" && v.contains("wr_rt=rt1"))
+            );
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: r#"{"name":"Cookie读者"}"#.as_bytes().to_vec(),
+            })
+        });
+        let reply = message(
+            &mut Weread,
+            &host,
+            json!({"type": "login-cookie", "cookie": "wr_vid=42; wr_skey=sk1; wr_rt=rt1"}),
+        );
+        assert_eq!(reply["type"], "logged-in", "{reply}");
+        assert_eq!(reply["name"], "Cookie读者");
     }
 
     #[test]
@@ -614,74 +1572,162 @@ mod tests {
         let host = installed();
         host::storage::set(LOGIN_KEY, "986ce9c3-d314-4d81-a9e5-bdd0547521fb").unwrap();
         host.on_fetch(|_request| Err(Error::Failed("timed out".into())));
-        let reply = message(&mut Weread, &host, json!({"type":"poll"}));
+        let reply = message(&mut Weread, &host, json!({"type": "poll"}));
         assert_eq!(reply["type"], "pending", "{reply}");
     }
 
     #[test]
-    fn shelf_and_chapter_follow_the_stored_session() {
+    fn shelf_sharded_chapter_cache_and_read_here_command_work_end_to_end() {
         let host = installed();
         host::storage::set(
             SESSION_KEY,
-            &json!({"vid":"7","skey":"secret-skey","name":"读者"}).to_string(),
+            &json!({"vid":"7","skey":"secret-skey","name":"读者","cookies":{"wr_rt":"rt1"}})
+                .to_string(),
         )
         .unwrap();
-        host.on_fetch(|request| {
+        let shard_bytes = make_shard_response("PHA+5L2g5aW977yM5b6u5L+h6K+75LmmPC9wPg==");
+        let body_len = shard_bytes.len();
+        let raw_payload = String::from_utf8(shard_bytes).unwrap();
+        let full_body = &raw_payload[32..];
+        let cut1 = full_body.len() / 3;
+        let cut2 = (full_body.len() * 2) / 3;
+        let s0 = format!(
+            "{}{}",
+            md5_hex(&full_body.as_bytes()[..cut1]).to_ascii_uppercase(),
+            &full_body[..cut1]
+        );
+        let s1 = format!(
+            "{}{}",
+            md5_hex(&full_body.as_bytes()[cut1..cut2]).to_ascii_uppercase(),
+            &full_body[cut1..cut2]
+        );
+        let s3 = format!(
+            "{}{}",
+            md5_hex(&full_body.as_bytes()[cut2..]).to_ascii_uppercase(),
+            &full_body[cut2..]
+        );
+        assert!(body_len > 32);
+
+        host.on_fetch(move |request| {
             let body = if request.url.contains("shelf/sync") {
-                r#"{"books":[{"bookId":"10","title":"测试书","author":"甲","readUpdateTime":3}]}"#
+                r#"{"books":[{"bookId":"10","title":"测试书","author":"甲","readUpdateTime":3,"format":"epub"}],"bookProgress":[{"bookId":"10","chapterUid":4,"progress":50,"updateTime":10}],"archive":[{"name":"我的书单","bookIds":["10"]}]}"#
+                    .as_bytes()
+                    .to_vec()
             } else if request.url.contains("chapterInfos") {
-                r#"{"data":[{"chapters":[{"chapterUid":4,"title":"第一章","level":1}]}]}"#
-            } else if request.url.contains("/chapter/") {
-                r#"{"content":[{"text":"正文一段"}]}"#
+                r#"{"data":[{"bookId":"10","updated":[{"chapterUid":4,"chapterIdx":1,"title":"第一章","level":1}]}]}"#
+                    .as_bytes()
+                    .to_vec()
+            } else if request.url.contains("getProgress") {
+                r#"{"book":{"chapterUid":4,"progress":50}}"#.as_bytes().to_vec()
+            } else if request.url.contains("/chapter/e_0") {
+                s0.as_bytes().to_vec()
+            } else if request.url.contains("/chapter/e_1") {
+                s1.as_bytes().to_vec()
+            } else if request.url.contains("/chapter/e_3") {
+                s3.as_bytes().to_vec()
             } else {
-                r#"{"name":"读者"}"#
-            }
-            .as_bytes()
-            .to_vec();
-            assert!(
-                request
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name == "x-skey" && value == "secret-skey")
-            );
+                r#"{"name":"读者"}"#.as_bytes().to_vec()
+            };
             Ok(openidea_plugin::HttpResponse {
                 status: 200,
                 headers: vec![],
                 body,
             })
         });
+
         let mut plugin = Weread;
-        let shelf = message(&mut plugin, &host, json!({"type":"shelf"}));
+        let shelf = message(&mut plugin, &host, json!({"type": "shelf"}));
         assert_eq!(shelf["books"][0]["title"], "测试书", "{shelf}");
-        let book = message(&mut plugin, &host, json!({"type":"book","bookId":"10"}));
+        assert_eq!(shelf["archives"][0]["name"], "我的书单");
+
+        let book = message(&mut plugin, &host, json!({"type": "book", "bookId": "10"}));
         assert_eq!(book["chapters"][0]["uid"], 4);
+        assert_eq!(book["resumeUid"], 4);
+
         let chapter = message(
             &mut plugin,
             &host,
-            json!({"type":"chapter","bookId":"10","chapterUid":4}),
+            json!({"type": "chapter", "bookId": "10", "chapterUid": 4, "bookTitle": "测试书", "author": "甲", "title": "第一章"}),
         );
-        assert_eq!(chapter["paragraphs"][0], "正文一段");
-        assert_eq!(
-            host::storage::get("progress.10").unwrap().as_deref(),
-            Some("4")
+        assert_eq!(chapter["paragraphs"][0], "你好，微信读书", "{chapter}");
+        assert_eq!(chapter["fromCache"], false);
+
+        // Second fetch hits local cache.
+        let cached = message(
+            &mut plugin,
+            &host,
+            json!({"type": "chapter", "bookId": "10", "chapterUid": 4}),
         );
+        assert_eq!(cached["fromCache"], true);
+
+        // `read-here` command now works immediately after reading in sidebar!
+        plugin
+            .run_command("read-here", &host.invocation(), None)
+            .expect("read-here should succeed using saved READING_KEY");
     }
 
     #[test]
-    fn opening_the_official_site_uses_the_browser() {
+    fn expired_skey_renews_automatically_with_wr_rt() {
         let host = installed();
-        let reply = message(&mut Weread, &host, json!({"type":"open-external"}));
-        assert_eq!(reply["url"], "https://weread.qq.com/");
+        host::storage::set(
+            SESSION_KEY,
+            &json!({"vid":"7","skey":"old-skey","name":"读者","cookies":{"wr_rt":"valid-rt"}})
+                .to_string(),
+        )
+        .unwrap();
+        host.on_fetch(|request| {
+            if request.url.contains("/web/login/renewal") {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![("Set-Cookie".into(), "wr_skey=fresh-skey; Path=/".into())],
+                    body: br#"{"succ":1}"#.to_vec(),
+                });
+            }
+            let has_fresh = request
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-skey" && v == "fresh-skey");
+            if !has_fresh {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: vec![],
+                    body: br#"{"errCode":-2012}"#.to_vec(),
+                });
+            }
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: r#"{"books":[{"bookId":"99","title":"续期成功书","author":"乙"}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            })
+        });
+        let reply = message(&mut Weread, &host, json!({"type": "shelf"}));
+        assert_eq!(reply["books"][0]["title"], "续期成功书", "{reply}");
+    }
+
+    #[test]
+    fn opening_book_in_browser_uses_hashed_reader_url() {
+        let host = installed();
+        let reply = message(
+            &mut Weread,
+            &host,
+            json!({"type": "open-external", "bookId": "43208843"}),
+        );
+        assert_eq!(
+            reply["url"],
+            "https://weread.qq.com/web/reader/c9c321c07293508bc9c79df"
+        );
         assert_eq!(
             host.opened_urls(),
-            vec!["https://weread.qq.com/".to_string()]
+            vec!["https://weread.qq.com/web/reader/c9c321c07293508bc9c79df".to_string()]
         );
     }
 
     #[test]
     fn denied_network_is_explained() {
         let host = MockHost::install().with_capabilities(&["storage"]);
-        let reply = message(&mut Weread, &host, json!({"type":"start-login"}));
+        let reply = message(&mut Weread, &host, json!({"type": "start-login"}));
         assert_eq!(reply["type"], "error");
         assert!(reply["message"].as_str().unwrap().contains("网络权限"));
     }

@@ -1,19 +1,29 @@
-//! WeChat Read web API, parsed without talking to the network.
+//! WeChat Read web API client helpers and pure parsers (no direct network I/O).
 //!
-//! The site's login page (`weread.qq.com`, Nuxt) asks `GET /api/auth/getLoginUid`
-//! for an id, shows a QR code of `https://weread.qq.com/web/confirm?uid=…`, and
-//! long-polls `GET /api/auth/getLoginInfo`. A successful body carries
-//! `accessToken` and `webLoginVid`, which the site then sends as `wr_skey` /
-//! `wr_vid` (and as the `x-skey` / `x-vid` headers).
+//! Handles:
+//! - QR login (`getLoginUid` / `getLoginInfo`), Cookie import, and `/web/login/renewal`
+//! - Shelf sync (`books`, `archive` groups, `bookProgress`)
+//! - Chapter catalog (`data[0].updated` and legacy `chapters` envelopes)
+//! - Chapter content (`book/info` + signed `e_0..e_3` / `t_0..t_1` shards + fallback HTML/JSON)
+//! - Cloud reading progress (`getProgress`)
+//! - Bookstore search (`search/global`) and add-to-shelf (`shelf/add`)
+//! - Book highlights & thoughts (`bookmarklist`, `review/list`) and Markdown export
+
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+use crate::crypto::{calc_hash, encode_uri_component, sign_payload};
+
+pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const LOGIN_POLL_MS: u32 = 3_500;
-pub const READ_TIMEOUT_MS: u32 = 4_000;
+pub const READ_TIMEOUT_MS: u32 = 6_000;
 /// Keep chapter payloads inside a single plugin message.
 pub const MAX_CHAPTER_CHARS: usize = 400_000;
+
+const SHARD_PS: &str = "a2b325707a19e580g0186a2";
+const SHARD_PC: &str = "430321207a19e581g013ab0";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -21,30 +31,199 @@ pub struct Session {
     pub skey: String,
     #[serde(default)]
     pub name: String,
+    /// Full WeChat Read cookie jar (`wr_rt`, `wr_gid`, `wr_localvid`, etc.).
+    #[serde(default)]
+    pub cookies: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl Session {
+    /// Parses a browser `Cookie` header string (or `wr_vid=...; wr_skey=...`) into a [`Session`].
+    pub fn from_cookie_string(raw: &str) -> Result<Self, String> {
+        let cleaned = raw.trim();
+        let cleaned = cleaned
+            .strip_prefix("Cookie:")
+            .or_else(|| cleaned.strip_prefix("cookie:"))
+            .unwrap_or(cleaned)
+            .trim();
+        if cleaned.is_empty() {
+            return Err("请粘贴从浏览器复制的微信读书 Cookie".into());
+        }
+
+        let mut cookies = BTreeMap::new();
+        for piece in cleaned.split([';', '\n', '\r']) {
+            let piece = piece.trim();
+            if piece.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = piece.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            if key.is_empty()
+                || val.is_empty()
+                || !valid_cookie_token(key)
+                || !valid_cookie_value(val)
+            {
+                continue;
+            }
+            cookies.insert(key.to_string(), val.to_string());
+        }
+
+        let vid = cookies
+            .get("wr_vid")
+            .cloned()
+            .filter(|id| valid_id(id))
+            .ok_or_else(|| "Cookie 中缺少有效的 wr_vid，请复制完整的微信读书 Cookie".to_string())?;
+        let skey = cookies
+            .get("wr_skey")
+            .cloned()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "Cookie 中缺少 wr_skey，请先在浏览器登录微信读书后再复制".to_string())?;
+        let name = cookies
+            .get("wr_name")
+            .cloned()
+            .unwrap_or_default()
+            .chars()
+            .take(40)
+            .collect();
+
+        Ok(Self {
+            vid,
+            skey,
+            name,
+            cookies,
+        })
+    }
+
+    pub fn has_refresh_token(&self) -> bool {
+        self.cookies
+            .get("wr_rt")
+            .is_some_and(|rt| !rt.trim().is_empty())
+    }
+
+    pub fn cookie_header(&self) -> String {
+        let mut merged = self.cookies.clone();
+        merged.insert("wr_vid".into(), self.vid.clone());
+        merged.insert("wr_skey".into(), self.skey.clone());
+        merged
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Book {
     pub id: String,
     pub title: String,
     pub author: String,
     pub updated: i64,
     pub progress: Option<u32>,
+    #[serde(default)]
+    pub finished: bool,
+    #[serde(default)]
+    pub cloud_chapter_uid: Option<u32>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub category: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShelfArchive {
+    pub name: String,
+    pub book_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShelfData {
+    pub books: Vec<Book>,
+    pub archives: Vec<ShelfArchive>,
+    pub last_read_book_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Chapter {
     pub uid: u32,
     pub title: String,
     pub level: u32,
+    #[serde(default)]
+    pub idx: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterBlock {
+    /// One of `"heading"`, `"subheading"`, `"quote"`, `"image"`, `"text"`.
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterText {
+    pub paragraphs: Vec<String>,
+    #[serde(default)]
+    pub blocks: Vec<ChapterBlock>,
+    /// The body is an encrypted/paid layout this reader cannot draw.
+    pub encrypted: bool,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChapterText {
-    pub paragraphs: Vec<String>,
-    /// The body is an encrypted layout this reader cannot draw.
-    pub encrypted: bool,
-    pub truncated: bool,
+pub struct BookInfo {
+    pub format: Option<String>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub intro: Option<String>,
+    pub auth_error: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudProgress {
+    pub chapter_uid: Option<u32>,
+    pub chapter_idx: Option<u32>,
+    pub progress: Option<u32>,
+    pub update_time: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreBook {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub intro: String,
+    pub category: String,
+    pub rating: Option<String>,
+    pub rating_title: Option<String>,
+    pub reading_count: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchPage {
+    pub books: Vec<StoreBook>,
+    pub total_count: usize,
+    pub has_more: bool,
+    pub next_max_idx: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookNote {
+    pub chapter_uid: u32,
+    pub chapter_title: String,
+    /// `"highlight"`, `"thought"`, or `"summary"`.
+    pub kind: String,
+    pub mark_text: String,
+    pub content: String,
+    pub create_time: i64,
+    pub range_start: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,41 +241,94 @@ pub enum LoginUpdate {
 pub struct Prefs {
     #[serde(default = "default_font")]
     pub font_size: u32,
+    #[serde(default = "default_line_height")]
+    pub line_height: String,
+    /// `"auto"`, `"paper"`, `"green"`, or `"dark"`.
+    #[serde(default)]
+    pub theme: String,
+    /// Legacy boolean kept for backward compatibility with 0.1.0 storage.
     #[serde(default)]
     pub paper: bool,
+    #[serde(default = "default_indent")]
+    pub indent: bool,
     #[serde(default)]
     pub disguise: bool,
     #[serde(default = "default_disguise_title")]
     pub disguise_title: String,
+    /// `"all"`, `"archive"`, or `"status"`.
+    #[serde(default = "default_shelf_group")]
+    pub shelf_group: String,
+    /// `"recent"`, `"progress"`, or `"title"`.
+    #[serde(default = "default_shelf_sort")]
+    pub shelf_sort: String,
 }
 
 fn default_font() -> u32 {
-    20
+    18
+}
+
+fn default_line_height() -> String {
+    "normal".into()
+}
+
+fn default_indent() -> bool {
+    true
 }
 
 fn default_disguise_title() -> String {
     "工作记录.docx".into()
 }
 
+fn default_shelf_group() -> String {
+    "all".into()
+}
+
+fn default_shelf_sort() -> String {
+    "recent".into()
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             font_size: default_font(),
+            line_height: default_line_height(),
+            theme: "auto".into(),
             paper: false,
+            indent: default_indent(),
             disguise: false,
             disguise_title: default_disguise_title(),
+            shelf_group: default_shelf_group(),
+            shelf_sort: default_shelf_sort(),
         }
     }
 }
 
 impl Prefs {
     pub fn clamped(mut self) -> Self {
-        self.font_size = self.font_size.clamp(15, 32);
+        self.font_size = self.font_size.clamp(14, 32);
+        self.line_height = match self.line_height.as_str() {
+            "compact" | "normal" | "loose" => self.line_height,
+            _ => default_line_height(),
+        };
+        self.theme = match self.theme.as_str() {
+            "auto" | "paper" | "green" | "dark" => self.theme,
+            _ if self.paper => "paper".into(),
+            _ => "auto".into(),
+        };
+        self.paper = self.theme == "paper";
         let title = self.disguise_title.trim();
         self.disguise_title = if title.is_empty() {
             default_disguise_title()
         } else {
             title.chars().take(40).collect()
+        };
+        self.shelf_group = match self.shelf_group.as_str() {
+            "all" | "archive" | "status" => self.shelf_group,
+            _ => default_shelf_group(),
+        };
+        self.shelf_sort = match self.shelf_sort.as_str() {
+            "recent" | "progress" | "title" => self.shelf_sort,
+            _ => default_shelf_sort(),
         };
         self
     }
@@ -128,30 +360,120 @@ pub fn login_info_url(uid: &str, otp: Option<&str>) -> Result<String, String> {
     Ok(url)
 }
 
-pub fn user_info_url(vid: &str) -> Result<String, String> {
+pub fn renewal_url() -> &'static str {
+    "https://weread.qq.com/web/login/renewal"
+}
+
+pub fn renewal_body() -> String {
+    json!({"rq": encode_uri_component("https://weread.qq.com/")}).to_string()
+}
+
+pub fn user_info_urls(vid: &str) -> Result<[String; 2], String> {
     if !valid_id(vid) {
         return Err("用户编号无效".into());
     }
-    Ok(format!("https://weread.qq.com/api/userInfo?userVid={vid}"))
+    Ok([
+        format!("https://weread.qq.com/web/user?userVid={vid}"),
+        format!("https://weread.qq.com/api/userInfo?userVid={vid}"),
+    ])
 }
 
-pub fn shelf_url() -> &'static str {
-    "https://i.weread.qq.com/shelf/sync?synckey=0&teenmode=0&album=1&onlyBookid=0"
+pub fn shelf_urls() -> [&'static str; 2] {
+    [
+        "https://weread.qq.com/web/shelf/sync",
+        "https://i.weread.qq.com/shelf/sync?synckey=0&teenmode=0&album=1&onlyBookid=0",
+    ]
 }
 
-pub fn chapter_list_url() -> &'static str {
-    "https://i.weread.qq.com/book/chapterInfos"
+pub fn shelf_add_url() -> &'static str {
+    "https://weread.qq.com/web/shelf/add"
+}
+
+pub fn shelf_add_body(book_id: &str) -> Result<String, String> {
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    Ok(json!({"bookIds": [book_id]}).to_string())
+}
+
+pub fn chapter_list_urls() -> [&'static str; 2] {
+    [
+        "https://weread.qq.com/web/book/chapterInfos",
+        "https://i.weread.qq.com/book/chapterInfos",
+    ]
 }
 
 pub fn chapter_list_body(book_id: &str) -> Result<String, String> {
     if !valid_id(book_id) {
         return Err("书目编号无效".into());
     }
-    Ok(format!(r#"{{"bookIds":["{book_id}"]}}"#))
+    Ok(json!({
+        "bookIds": [book_id],
+        "synckeys": [0],
+        "teenmode": 0
+    })
+    .to_string())
 }
 
-/// Official pages this reader tries, in order. Both are the web app's own reads.
-pub fn chapter_content_urls(book_id: &str, uid: u32) -> Result<[String; 2], String> {
+pub fn book_info_url(book_id: &str) -> Result<String, String> {
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    Ok(format!("https://weread.qq.com/web/book/info?bookId={book_id}"))
+}
+
+pub fn book_progress_url(book_id: &str) -> Result<String, String> {
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    Ok(format!(
+        "https://weread.qq.com/web/book/getProgress?bookId={book_id}"
+    ))
+}
+
+pub fn chapter_shard_url(shard: &str) -> String {
+    format!("https://weread.qq.com/web/book/chapter/{shard}")
+}
+
+/// Builds the signed JSON body for WeChat Read's `/web/book/chapter/{e_0..e_3|t_0..t_1}` endpoints.
+pub fn chapter_shard_body(
+    book_id: &str,
+    uid: u32,
+    st: u8,
+    now_secs: u64,
+    rand_n: u32,
+) -> Result<String, String> {
+    if !valid_id(book_id) || uid == 0 {
+        return Err("章节编号无效".into());
+    }
+    let b = calc_hash(book_id);
+    let c = calc_hash(&uid.to_string());
+    let r = u64::from(rand_n % 10_000).pow(2);
+    let fields = vec![
+        ("b", b.clone()),
+        ("c", c.clone()),
+        ("ct", now_secs.to_string()),
+        ("pc", SHARD_PC.to_string()),
+        ("ps", SHARD_PS.to_string()),
+        ("r", r.to_string()),
+        ("st", st.to_string()),
+    ];
+    let s = sign_payload(&fields);
+    Ok(json!({
+        "b": b,
+        "c": c,
+        "r": r,
+        "st": st,
+        "ct": now_secs,
+        "ps": SHARD_PS,
+        "pc": SHARD_PC,
+        "s": s,
+    })
+    .to_string())
+}
+
+/// Legacy chapter endpoints kept as fallback for custom/mock servers or non-sharded responses.
+pub fn legacy_chapter_urls(book_id: &str, uid: u32) -> Result<[String; 2], String> {
     if !valid_id(book_id) || uid == 0 {
         return Err("章节编号无效".into());
     }
@@ -161,11 +483,47 @@ pub fn chapter_content_urls(book_id: &str, uid: u32) -> Result<[String; 2], Stri
     ])
 }
 
+pub fn search_books_url(keyword: &str, max_idx: usize, count: usize) -> Result<String, String> {
+    let trimmed = keyword.trim();
+    if trimmed.is_empty() {
+        return Err("请输入书名或作者关键词".into());
+    }
+    let encoded = encode_uri_component(trimmed);
+    let count = count.clamp(1, 40);
+    Ok(format!(
+        "https://weread.qq.com/web/search/global?keyword={encoded}&maxIdx={max_idx}&fragmentSize=120&count={count}"
+    ))
+}
+
+pub fn bookmark_list_urls(book_id: &str) -> Result<[String; 2], String> {
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    Ok([
+        format!("https://weread.qq.com/web/book/bookmarklist?bookId={book_id}"),
+        format!("https://i.weread.qq.com/book/bookmarklist?bookId={book_id}"),
+    ])
+}
+
+pub fn review_list_urls(book_id: &str) -> Result<[String; 2], String> {
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    Ok([
+        format!(
+            "https://weread.qq.com/web/review/list?bookId={book_id}&listType=11&mine=1&synckey=0"
+        ),
+        format!("https://i.weread.qq.com/review/list?bookId={book_id}&listType=11&mine=1&synckey=0"),
+    ])
+}
+
+/// Real WeChat Read web reader URL using the hashed book slug.
 pub fn reader_url(book_id: &str) -> Result<String, String> {
     if !valid_id(book_id) {
         return Err("书目编号无效".into());
     }
-    Ok(format!("https://weread.qq.com/web/reader/{book_id}"))
+    let hash = calc_hash(book_id);
+    Ok(format!("https://weread.qq.com/web/reader/{hash}"))
 }
 
 pub fn site_url() -> &'static str {
@@ -177,7 +535,7 @@ fn valid_uid(uid: &str) -> bool {
     (8..=80).contains(&n) && uid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     let n = id.len();
     (1..=64).contains(&n)
         && id
@@ -185,11 +543,28 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+fn valid_cookie_token(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn valid_cookie_value(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 2048
+        && val
+            .bytes()
+            .all(|b| b >= 0x20 && b != 0x7f && b != b';')
+}
+
 pub fn anonymous_headers() -> Vec<(String, String)> {
     vec![
         ("User-Agent".into(), USER_AGENT.into()),
         ("Accept".into(), "application/json, text/plain, */*".into()),
         ("Referer".into(), "https://weread.qq.com/".into()),
+        ("Origin".into(), "https://weread.qq.com".into()),
     ]
 }
 
@@ -197,10 +572,7 @@ pub fn auth_headers(session: &Session) -> Vec<(String, String)> {
     let mut headers = anonymous_headers();
     headers.push(("x-vid".into(), session.vid.clone()));
     headers.push(("x-skey".into(), session.skey.clone()));
-    headers.push((
-        "Cookie".into(),
-        format!("wr_vid={}; wr_skey={}", session.vid, session.skey),
-    ));
+    headers.push(("Cookie".into(), session.cookie_header()));
     headers
 }
 
@@ -228,17 +600,28 @@ pub fn parse_login_info(body: &str) -> Result<LoginUpdate, String> {
         let Some(vid) = vid.filter(|id| valid_id(id)) else {
             return Err("登录成功但没有用户编号".into());
         };
+        let mut cookies = BTreeMap::new();
+        cookies.insert("wr_vid".into(), vid.clone());
+        cookies.insert("wr_skey".into(), token.to_string());
+        if let Some(rt) = value
+            .get("refreshToken")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && valid_cookie_value(s))
+        {
+            cookies.insert("wr_rt".into(), rt.to_string());
+        }
         return Ok(LoginUpdate::Success(Session {
             vid,
             skey: token.to_string(),
             name: String::new(),
+            cookies,
         }));
     }
     let code = value.get("logicCode").and_then(Value::as_str).unwrap_or("");
     Ok(match code {
         "NEED_OTP" => LoginUpdate::NeedOtp,
-        "LOGIN_TIMEOUT" | "EXPIRED" | "QR_EXPIRED" => LoginUpdate::Expired,
-        "OTP_EXPIRED" => LoginUpdate::Expired,
+        "LOGIN_TIMEOUT" | "EXPIRED" | "QR_EXPIRED" | "OTP_EXPIRED" => LoginUpdate::Expired,
         "OTP_NOT_MATCH" => LoginUpdate::OtpRejected,
         "" => LoginUpdate::Rejected("登录没有完成".into()),
         other => LoginUpdate::Rejected(format!("登录未完成（{other}）")),
@@ -261,18 +644,70 @@ pub fn parse_user_name(body: &str) -> Option<String> {
     }
 }
 
-pub fn unauthorized(status: u16, body: &str) -> bool {
-    status == 401 || body.contains("用户不存在") || body.contains("LOGIN ERR")
+/// Extracts WeChat Read's auth error code (`-2010`, `-2012`, `-2013`, `-12013`) if present.
+pub fn auth_error_code(body: &str) -> Option<i64> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let code = value
+        .get("errcode")
+        .or_else(|| value.get("errCode"))
+        .and_then(Value::as_i64)?;
+    if matches!(code, -2010 | -2012 | -2013 | -12013) {
+        Some(code)
+    } else {
+        None
+    }
 }
 
-pub fn parse_shelf(body: &str) -> Result<Vec<Book>, String> {
+pub fn is_renewal_dead(body: &str) -> bool {
+    matches!(auth_error_code(body), Some(-2013 | -12013))
+}
+
+pub fn renewal_succeeded(status: u16, body: &str) -> bool {
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    serde_json::from_str::<Value>(body).ok().is_some_and(|v| {
+        v.get("succ").and_then(Value::as_i64) == Some(1)
+            || v.get("succ").and_then(Value::as_str) == Some("1")
+    })
+}
+
+pub fn unauthorized(status: u16, body: &str) -> bool {
+    if status == 401 || status == 403 {
+        return true;
+    }
+    if body.contains("用户不存在") || body.contains("LOGIN ERR") {
+        return true;
+    }
+    if let Some(code) = auth_error_code(body) {
+        // Guard against false positives if a 200 payload still carries real data.
+        if status >= 400 {
+            return true;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(body) {
+            let has_payload = value.get("books").is_some()
+                || value.get("data").is_some()
+                || value.get("format").is_some()
+                || value.get("name").is_some();
+            return !has_payload && matches!(code, -2010 | -2012 | -2013 | -12013);
+        }
+    }
+    false
+}
+
+pub fn parse_shelf(body: &str) -> Result<ShelfData, String> {
     let value: Value = serde_json::from_str(body).map_err(|_| "书架不是 JSON".to_string())?;
-    if unauthorized(200, body) && value.get("errcode").is_some() {
+    if unauthorized(200, body) {
         return Err("登录已失效".into());
     }
     let Some(items) = value.get("books").and_then(Value::as_array) else {
-        return Ok(Vec::new());
+        return Ok(ShelfData {
+            books: Vec::new(),
+            archives: Vec::new(),
+            last_read_book_id: None,
+        });
     };
+
     let mut books = Vec::new();
     for item in items {
         let book = item.get("book").unwrap_or(item);
@@ -281,60 +716,137 @@ pub fn parse_shelf(body: &str) -> Result<Vec<Book>, String> {
         };
         let title = text_field(book, &["title", "bookTitle"]).unwrap_or_else(|| "未命名".into());
         let author = text_field(book, &["author", "authorName"]).unwrap_or_default();
+        let category = text_field(book, &["category"]).unwrap_or_default();
+        let format = text_field(book, &["format"]).map(|f| f.to_ascii_lowercase());
         let updated = item
             .get("readUpdateTime")
             .or_else(|| book.get("readUpdateTime"))
             .or_else(|| item.get("updateTime"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
+        let progress = book
+            .get("progress")
+            .and_then(Value::as_u64)
+            .map(|n| u32::try_from(n).unwrap_or(100).min(100));
+        let finished = book
+            .get("finished")
+            .and_then(Value::as_bool)
+            .or_else(|| book.get("finishReading").and_then(Value::as_u64).map(|n| n != 0))
+            .unwrap_or(false);
         books.push(Book {
             id,
             title,
             author,
             updated,
-            progress: None,
+            progress,
+            finished,
+            cloud_chapter_uid: None,
+            format,
+            category,
         });
     }
-    if let Some(progress) = value.get("bookProgress").and_then(Value::as_array) {
-        for entry in progress {
+
+    let mut last_read_book_id: Option<String> = None;
+    let mut max_progress_time: i64 = -1;
+
+    if let Some(progress_list) = value.get("bookProgress").and_then(Value::as_array) {
+        for entry in progress_list {
             let Some(id) = json_id(entry.get("bookId")) else {
                 continue;
             };
+            let p_time = entry.get("updateTime").and_then(Value::as_i64).unwrap_or(0);
+            if p_time > max_progress_time {
+                max_progress_time = p_time;
+                last_read_book_id = Some(id.clone());
+            }
             let Some(book) = books.iter_mut().find(|book| book.id == id) else {
                 continue;
             };
-            book.progress = entry
+            if let Some(p) = entry
                 .get("progress")
                 .and_then(Value::as_u64)
-                .map(|n| u32::try_from(n).unwrap_or(100).min(100));
+                .map(|n| u32::try_from(n).unwrap_or(100).min(100))
+            {
+                book.progress = Some(p);
+                if p >= 100 {
+                    book.finished = true;
+                }
+            }
+            if entry.get("finished").and_then(Value::as_bool) == Some(true) {
+                book.finished = true;
+            }
+            if let Some(uid) = entry
+                .get("chapterUid")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&u| u > 0)
+            {
+                book.cloud_chapter_uid = Some(uid);
+            }
+            if p_time > book.updated {
+                book.updated = p_time;
+            }
         }
     }
+
+    let mut archives = Vec::new();
+    if let Some(raw_archives) = value.get("archive").and_then(Value::as_array) {
+        for entry in raw_archives {
+            let Some(ids_val) = entry.get("bookIds").and_then(Value::as_array) else {
+                continue;
+            };
+            let name = text_field(entry, &["name"]).unwrap_or_else(|| "未命名分组".into());
+            let book_ids: Vec<String> = ids_val
+                .iter()
+                .filter_map(|v| json_id(Some(v)))
+                .filter(|id| valid_id(id))
+                .collect();
+            if !book_ids.is_empty() {
+                archives.push(ShelfArchive { name, book_ids });
+            }
+        }
+    }
+
     books.sort_by(|a, b| {
         b.updated
             .cmp(&a.updated)
             .then_with(|| a.title.cmp(&b.title))
     });
     books.truncate(500);
-    Ok(books)
+    Ok(ShelfData {
+        books,
+        archives,
+        last_read_book_id,
+    })
 }
 
 pub fn parse_chapters(body: &str) -> Result<Vec<Chapter>, String> {
     let value: Value = serde_json::from_str(body).map_err(|_| "目录不是 JSON".to_string())?;
     let list = value
-        .pointer("/data/0/chapters")
+        .pointer("/data/0/updated")
+        .or_else(|| value.pointer("/data/0/chapters"))
+        .or_else(|| value.get("updated"))
         .or_else(|| value.get("chapters"))
+        .or_else(|| value.pointer("/data/updated"))
         .or_else(|| value.pointer("/data/chapters"))
         .and_then(Value::as_array);
     let Some(list) = list else {
-        if value.get("errcode").is_some() {
+        if let Some(code) = value
+            .get("errcode")
+            .or_else(|| value.get("errCode"))
+            .and_then(Value::as_i64)
+            && code != 0
+        {
             return Err("目录读取失败，登录可能已失效".into());
         }
         return Ok(Vec::new());
     };
+
     let mut chapters = Vec::new();
-    for item in list {
+    for (position, item) in list.iter().enumerate() {
         let Some(uid) = item
             .get("chapterUid")
+            .or_else(|| item.get("uid"))
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
         else {
@@ -349,10 +861,85 @@ pub fn parse_chapters(body: &str) -> Result<Vec<Chapter>, String> {
             .get("level")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(1);
-        chapters.push(Chapter { uid, title, level });
+            .unwrap_or(1)
+            .clamp(1, 6);
+        let idx = item
+            .get("chapterIdx")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or((position + 1) as u32);
+        chapters.push(Chapter {
+            uid,
+            title,
+            level,
+            idx,
+        });
     }
     Ok(chapters)
+}
+
+pub fn parse_book_info(body: &str) -> BookInfo {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return BookInfo {
+            format: None,
+            title: None,
+            author: None,
+            intro: None,
+            auth_error: None,
+        };
+    };
+    let auth_error = value
+        .get("errCode")
+        .or_else(|| value.get("errcode"))
+        .and_then(Value::as_i64)
+        .filter(|c| matches!(c, -2010 | -2012 | -2013 | -12013));
+    let format = text_field(&value, &["format"]).map(|f| f.to_ascii_lowercase());
+    let title = text_field(&value, &["title"]);
+    let author = text_field(&value, &["author"]);
+    let intro = value
+        .get("intro")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(600).collect());
+    BookInfo {
+        format,
+        title,
+        author,
+        intro,
+        auth_error,
+    }
+}
+
+pub fn parse_book_progress(body: &str) -> Option<CloudProgress> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let book = value.get("book").unwrap_or(&value);
+    let chapter_uid = book
+        .get("chapterUid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&u| u > 0);
+    let chapter_idx = book
+        .get("chapterIdx")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let progress = book
+        .get("progress")
+        .and_then(Value::as_u64)
+        .map(|n| u32::try_from(n).unwrap_or(100).min(100));
+    let update_time = book
+        .get("updateTime")
+        .or_else(|| book.get("readUpdateTime"))
+        .and_then(Value::as_i64);
+    if chapter_uid.is_none() && progress.is_none() {
+        return None;
+    }
+    Some(CloudProgress {
+        chapter_uid,
+        chapter_idx,
+        progress,
+        update_time,
+    })
 }
 
 pub fn parse_chapter_body(body: &str) -> Result<ChapterText, String> {
@@ -360,12 +947,20 @@ pub fn parse_chapter_body(body: &str) -> Result<ChapterText, String> {
     if trimmed.is_empty() {
         return Err("这一章没有正文".into());
     }
-    if trimmed.starts_with('<') {
-        return Ok(paragraphs_from_html(trimmed));
+    let maybe_unescaped = decode_entity_escaped_html(trimmed);
+    let candidate = maybe_unescaped.trim();
+    if candidate.starts_with('<') {
+        return Ok(blocks_from_html(candidate));
     }
     let value: Value =
         serde_json::from_str(trimmed).map_err(|_| "章节正文不是可读的文本".to_string())?;
-    if value.get("errcode").is_some() && value.get("content").is_none() {
+    if let Some(code) = value
+        .get("errcode")
+        .or_else(|| value.get("errCode"))
+        .and_then(Value::as_i64)
+        && code != 0
+        && value.get("content").is_none()
+    {
         return Err("章节读取失败，登录可能已失效".into());
     }
     if value.get("encryptKey").is_some()
@@ -373,6 +968,7 @@ pub fn parse_chapter_body(body: &str) -> Result<ChapterText, String> {
     {
         return Ok(ChapterText {
             paragraphs: Vec::new(),
+            blocks: Vec::new(),
             encrypted: true,
             truncated: false,
         });
@@ -380,11 +976,257 @@ pub fn parse_chapter_body(body: &str) -> Result<ChapterText, String> {
     let content = value
         .get("content")
         .or_else(|| value.get("text"))
+        .or_else(|| value.pointer("/chapter/content"))
         .unwrap_or(&value);
-    Ok(paragraphs_from_content(content))
+    Ok(blocks_from_content(content))
 }
 
-pub fn chapter_markdown(book: &str, author: &str, chapter: &str, paragraphs: &[String]) -> String {
+/// Converts decoded plain text (from `t_0 + t_1`) into a [`ChapterText`].
+pub fn parse_plain_chapter(text: &str) -> ChapterText {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ChapterText {
+            paragraphs: Vec::new(),
+            blocks: Vec::new(),
+            encrypted: false,
+            truncated: false,
+        };
+    }
+    let maybe_html = decode_entity_escaped_html(trimmed);
+    if maybe_html.trim_start().starts_with('<') {
+        return blocks_from_html(maybe_html.trim());
+    }
+    let blocks = split_plain(trimmed)
+        .into_iter()
+        .map(|p| ChapterBlock {
+            kind: "text".into(),
+            text: p,
+        })
+        .collect();
+    limit_blocks(blocks, false)
+}
+
+pub fn parse_search_results(body: &str, max_idx: usize) -> Result<SearchPage, String> {
+    let value: Value = serde_json::from_str(body).map_err(|_| "搜索结果不是 JSON".to_string())?;
+    let raw_list = value
+        .get("books")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut books = Vec::new();
+    for item in &raw_list {
+        let info = item.get("bookInfo").unwrap_or(item);
+        let Some(id) = json_id(info.get("bookId")).filter(|id| valid_id(id)) else {
+            continue;
+        };
+        let title = text_field(info, &["title", "bookTitle"]).unwrap_or_else(|| "未命名".into());
+        let author = text_field(info, &["author", "authorName"]).unwrap_or_default();
+        let intro = info
+            .get("intro")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(400)
+            .collect();
+        let category = text_field(info, &["category"]).unwrap_or_default();
+        let rating = info
+            .get("newRating")
+            .and_then(Value::as_u64)
+            .filter(|&r| r > 0)
+            .map(|r| format!("{:.1}%", (r as f64) / 10.0));
+        let rating_title = info
+            .pointer("/newRatingDetail/title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let reading_count = item
+            .get("readingCount")
+            .or_else(|| info.get("readingCount"))
+            .and_then(Value::as_u64);
+        books.push(StoreBook {
+            id,
+            title,
+            author,
+            intro,
+            category,
+            rating,
+            rating_title,
+            reading_count,
+        });
+    }
+    let total_count = value
+        .get("totalCount")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(books.len());
+    let has_more = !books.is_empty()
+        && (value.get("hasMore").and_then(Value::as_i64) == Some(1)
+            || value.get("hasMore").and_then(Value::as_bool) == Some(true));
+    let next_max_idx = max_idx + books.len();
+    Ok(SearchPage {
+        books,
+        total_count,
+        has_more,
+        next_max_idx,
+    })
+}
+
+pub fn parse_notes(
+    bookmarks_body: Option<&str>,
+    reviews_body: Option<&str>,
+    chapters: &[Chapter],
+) -> Vec<BookNote> {
+    let chapter_titles: HashMap<u32, (usize, String)> = chapters
+        .iter()
+        .enumerate()
+        .map(|(idx, ch)| (ch.uid, (idx, ch.title.clone())))
+        .collect();
+
+    let mut notes = Vec::new();
+
+    if let Some(body) = bookmarks_body
+        && let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(updated) = value.get("updated").and_then(Value::as_array)
+    {
+        for item in updated {
+            let mark_text = item
+                .get("markText")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if mark_text.is_empty() {
+                continue;
+            }
+            let chapter_uid = item
+                .get("chapterUid")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let chapter_title = item
+                .get("chapterName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| chapter_titles.get(&chapter_uid).map(|(_, t)| t.clone()))
+                .unwrap_or_else(|| {
+                    if chapter_uid > 0 {
+                        format!("第 {chapter_uid} 章")
+                    } else {
+                        "未分章".into()
+                    }
+                });
+            let create_time = item.get("createTime").and_then(Value::as_i64).unwrap_or(0);
+            let range_start = parse_range_start(item.get("range").and_then(Value::as_str));
+            notes.push(BookNote {
+                chapter_uid,
+                chapter_title,
+                kind: "highlight".into(),
+                mark_text: mark_text.to_string(),
+                content: String::new(),
+                create_time,
+                range_start,
+            });
+        }
+    }
+
+    if let Some(body) = reviews_body
+        && let Ok(value) = serde_json::from_str::<Value>(body)
+        && let Some(reviews) = value.get("reviews").and_then(Value::as_array)
+    {
+        for entry in reviews {
+            let r = entry.get("review").unwrap_or(entry);
+            let content = r
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let mark_text = r
+                .get("abstract")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if content.is_empty() && mark_text.is_empty() {
+                continue;
+            }
+            let review_type = r.get("type").and_then(Value::as_i64).unwrap_or(1);
+            let kind = if review_type == 4 {
+                "summary"
+            } else {
+                "thought"
+            };
+            let chapter_uid = r
+                .get("chapterUid")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let chapter_title = r
+                .get("chapterName")
+                .or_else(|| r.get("chapterTitle"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| chapter_titles.get(&chapter_uid).map(|(_, t)| t.clone()))
+                .unwrap_or_else(|| {
+                    if kind == "summary" {
+                        "全书点评".into()
+                    } else if chapter_uid > 0 {
+                        format!("第 {chapter_uid} 章")
+                    } else {
+                        "未分章".into()
+                    }
+                });
+            let create_time = r.get("createTime").and_then(Value::as_i64).unwrap_or(0);
+            let range_start = parse_range_start(r.get("range").and_then(Value::as_str));
+            notes.push(BookNote {
+                chapter_uid,
+                chapter_title,
+                kind: kind.into(),
+                mark_text: mark_text.to_string(),
+                content: content.to_string(),
+                create_time,
+                range_start,
+            });
+        }
+    }
+
+    notes.sort_by(|a, b| {
+        let ord_a = if a.kind == "summary" {
+            0usize
+        } else {
+            chapter_titles
+                .get(&a.chapter_uid)
+                .map(|(i, _)| i + 1)
+                .unwrap_or(usize::MAX)
+        };
+        let ord_b = if b.kind == "summary" {
+            0usize
+        } else {
+            chapter_titles
+                .get(&b.chapter_uid)
+                .map(|(i, _)| i + 1)
+                .unwrap_or(usize::MAX)
+        };
+        ord_a
+            .cmp(&ord_b)
+            .then_with(|| a.chapter_uid.cmp(&b.chapter_uid))
+            .then_with(|| a.range_start.cmp(&b.range_start))
+            .then_with(|| a.create_time.cmp(&b.create_time))
+    });
+    notes
+}
+
+fn parse_range_start(range: Option<&str>) -> u64 {
+    range
+        .and_then(|r| r.split('-').next())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+pub fn chapter_markdown(book: &str, author: &str, chapter: &str, text: &ChapterText) -> String {
     let mut out = String::new();
     out.push_str("# ");
     out.push_str(book.trim());
@@ -397,14 +1239,102 @@ pub fn chapter_markdown(book: &str, author: &str, chapter: &str, paragraphs: &[S
     out.push_str("\n## ");
     out.push_str(chapter.trim());
     out.push_str("\n\n");
-    for paragraph in paragraphs {
-        out.push_str(paragraph);
-        out.push_str("\n\n");
+    if !text.blocks.is_empty() {
+        for block in &text.blocks {
+            match block.kind.as_str() {
+                "heading" => {
+                    out.push_str("### ");
+                    out.push_str(&block.text);
+                    out.push_str("\n\n");
+                }
+                "subheading" => {
+                    out.push_str("#### ");
+                    out.push_str(&block.text);
+                    out.push_str("\n\n");
+                }
+                "quote" => {
+                    for line in block.text.lines() {
+                        out.push_str("> ");
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                    out.push('\n');
+                }
+                "image" => {
+                    out.push('*');
+                    out.push_str(&block.text);
+                    out.push_str("*\n\n");
+                }
+                _ => {
+                    out.push_str(&block.text);
+                    out.push_str("\n\n");
+                }
+            }
+        }
+    } else {
+        for paragraph in &text.paragraphs {
+            out.push_str(paragraph);
+            out.push_str("\n\n");
+        }
+    }
+    out
+}
+
+pub fn notes_markdown(book: &str, author: &str, notes: &[BookNote]) -> String {
+    let mut out = String::new();
+    out.push_str("# ");
+    out.push_str(book.trim());
+    out.push_str(" · 读书笔记\n");
+    if !author.trim().is_empty() {
+        out.push('\n');
+        out.push_str(author.trim());
+        out.push('\n');
+    }
+    out.push('\n');
+    if notes.is_empty() {
+        out.push_str("这本书还没有划线或想法。\n");
+        return out;
+    }
+
+    let mut current_chapter = String::new();
+    for note in notes {
+        if note.chapter_title != current_chapter {
+            current_chapter = note.chapter_title.clone();
+            out.push_str("## ");
+            out.push_str(&current_chapter);
+            out.push_str("\n\n");
+        }
+        if !note.mark_text.is_empty() {
+            for line in note.mark_text.lines() {
+                out.push_str("> ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        if !note.content.is_empty() {
+            out.push_str("- **想法**：");
+            out.push_str(&note.content);
+            out.push_str("\n\n");
+        }
     }
     out
 }
 
 pub fn absorb_cookies(session: &mut Session, headers: &[(String, String)]) {
+    let extra = extract_cookies(headers);
+    for (key, raw) in extra {
+        if key == "wr_skey" {
+            session.skey = raw.clone();
+        } else if key == "wr_vid" && valid_id(&raw) {
+            session.vid = raw.clone();
+        }
+        session.cookies.insert(key, raw);
+    }
+}
+
+pub fn extract_cookies(headers: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
     for (name, value) in headers {
         if !name.eq_ignore_ascii_case("set-cookie") {
             continue;
@@ -418,65 +1348,80 @@ pub fn absorb_cookies(session: &mut Session, headers: &[(String, String)]) {
         };
         let key = key.trim();
         let raw = raw.trim();
-        if raw.is_empty() {
+        if raw.is_empty() || !valid_cookie_token(key) || !valid_cookie_value(raw) {
             continue;
         }
-        if key == "wr_skey" {
-            session.skey = raw.to_string();
-        } else if key == "wr_vid" && valid_id(raw) {
-            session.vid = raw.to_string();
-        }
+        out.insert(key.to_string(), raw.to_string());
+    }
+    out
+}
+
+fn decode_entity_escaped_html(input: &str) -> String {
+    if input.starts_with("&lt;") && input.contains("&gt;") {
+        let mut out = String::with_capacity(input.len());
+        push_decoded(&mut out, input);
+        out
+    } else {
+        input.to_string()
     }
 }
 
-fn paragraphs_from_content(content: &Value) -> ChapterText {
+fn blocks_from_content(content: &Value) -> ChapterText {
     match content {
-        Value::String(text) => {
-            if text.trim_start().starts_with('<') {
-                paragraphs_from_html(text)
-            } else {
-                limit_paragraphs(split_plain(text), false)
-            }
-        }
+        Value::String(text) => parse_plain_chapter(text),
         Value::Array(items) => {
-            let mut parts = Vec::new();
+            let mut blocks = Vec::new();
             for item in items {
                 if let Some(text) = item.as_str() {
-                    parts.extend(split_plain(text));
+                    for line in split_plain(text) {
+                        blocks.push(ChapterBlock {
+                            kind: "text".into(),
+                            text: line,
+                        });
+                    }
                 } else if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    parts.extend(split_plain(text));
+                    for line in split_plain(text) {
+                        blocks.push(ChapterBlock {
+                            kind: "text".into(),
+                            text: line,
+                        });
+                    }
                 }
             }
-            limit_paragraphs(parts, false)
+            limit_blocks(blocks, false)
         }
         _ => ChapterText {
             paragraphs: Vec::new(),
+            blocks: Vec::new(),
             encrypted: false,
             truncated: false,
         },
     }
 }
 
-fn paragraphs_from_html(html: &str) -> ChapterText {
-    limit_paragraphs(split_plain(&html_to_text(html)), false)
+pub fn blocks_from_html(html: &str) -> ChapterText {
+    let blocks = html_to_blocks(html);
+    limit_blocks(blocks, false)
 }
 
-fn limit_paragraphs(mut paragraphs: Vec<String>, encrypted: bool) -> ChapterText {
+fn limit_blocks(mut blocks: Vec<ChapterBlock>, encrypted: bool) -> ChapterText {
     let mut used = 0;
     let mut truncated = false;
-    paragraphs.retain(|paragraph| {
+    blocks.retain(|block| {
         if truncated {
             return false;
         }
-        if used + paragraph.len() > MAX_CHAPTER_CHARS {
+        if used + block.text.len() > MAX_CHAPTER_CHARS {
             truncated = true;
             return false;
         }
-        used += paragraph.len();
+        used += block.text.len();
         true
     });
+    let paragraphs = blocks.iter().map(|b| b.text.clone()).collect();
     ChapterText {
         paragraphs,
+        blocks,
         encrypted,
         truncated,
     }
@@ -490,14 +1435,32 @@ fn split_plain(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn html_to_text(html: &str) -> String {
+fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
     let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
-    let mut out = String::new();
+    let mut blocks: Vec<ChapterBlock> = Vec::new();
+    let mut current_kind = "text";
+    let mut current_buf = String::new();
+    let mut in_blockquote = false;
+
+    let flush = |blocks: &mut Vec<ChapterBlock>, buf: &mut String, kind: &str| {
+        for line in split_plain(buf) {
+            blocks.push(ChapterBlock {
+                kind: kind.to_string(),
+                text: line,
+            });
+        }
+        buf.clear();
+    };
+
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let rest = &lower[i..];
+            if rest.starts_with("<!--") {
+                i = skip_block(&lower, i, "-->");
+                continue;
+            }
             if rest.starts_with("<script") {
                 i = skip_block(&lower, i, "</script>");
                 continue;
@@ -506,32 +1469,113 @@ fn html_to_text(html: &str) -> String {
                 i = skip_block(&lower, i, "</style>");
                 continue;
             }
+            if rest.starts_with("<head") && matches!(rest.as_bytes().get(5), Some(b'>' | b' ' | b'\n' | b'\t')) {
+                i = skip_block(&lower, i, "</head>");
+                continue;
+            }
+            if rest.starts_with("<title") {
+                i = skip_block(&lower, i, "</title>");
+                continue;
+            }
+            if rest.starts_with("<svg") {
+                i = skip_block(&lower, i, "</svg>");
+                continue;
+            }
+
             let end = lower[i..]
                 .find('>')
                 .map(|n| i + n + 1)
                 .unwrap_or(html.len());
-            let tag = &lower[i..end];
-            if tag.starts_with("<br")
-                || tag.starts_with("</p")
-                || tag.starts_with("</div")
-                || tag.starts_with("</h")
-                || tag.starts_with("</li")
-                || tag.starts_with("<p")
-                || tag.starts_with("<img")
+            let tag_lower = &lower[i..end];
+            let tag_raw = &html[i..end];
+
+            if tag_lower.starts_with("<h1") || tag_lower.starts_with("<h2") {
+                flush(&mut blocks, &mut current_buf, current_kind);
+                current_kind = "heading";
+            } else if tag_lower.starts_with("<h3")
+                || tag_lower.starts_with("<h4")
+                || tag_lower.starts_with("<h5")
+                || tag_lower.starts_with("<h6")
             {
-                out.push('\n');
+                flush(&mut blocks, &mut current_buf, current_kind);
+                current_kind = "subheading";
+            } else if tag_lower.starts_with("</h") {
+                flush(&mut blocks, &mut current_buf, current_kind);
+                current_kind = if in_blockquote { "quote" } else { "text" };
+            } else if tag_lower.starts_with("<blockquote") {
+                flush(&mut blocks, &mut current_buf, current_kind);
+                in_blockquote = true;
+                current_kind = "quote";
+            } else if tag_lower.starts_with("</blockquote") {
+                flush(&mut blocks, &mut current_buf, current_kind);
+                in_blockquote = false;
+                current_kind = "text";
+            } else if tag_lower.starts_with("<img") {
+                flush(&mut blocks, &mut current_buf, current_kind);
+                let alt = extract_html_attr(tag_raw, "alt");
+                let label = match alt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(a) => format!("[图片: {a}]"),
+                    None => "[图片]".into(),
+                };
+                blocks.push(ChapterBlock {
+                    kind: "image".into(),
+                    text: label,
+                });
+            } else if tag_lower.starts_with("<br") {
+                current_buf.push('\n');
+            } else if tag_lower.starts_with("<p")
+                || tag_lower.starts_with("</p")
+                || tag_lower.starts_with("<div")
+                || tag_lower.starts_with("</div")
+                || tag_lower.starts_with("<li")
+                || tag_lower.starts_with("</li")
+                || tag_lower.starts_with("<tr")
+                || tag_lower.starts_with("</tr")
+                || tag_lower.starts_with("<pre")
+                || tag_lower.starts_with("</pre")
+                || tag_lower.starts_with("<section")
+                || tag_lower.starts_with("</section")
+            {
+                flush(&mut blocks, &mut current_buf, current_kind);
+                current_kind = if in_blockquote { "quote" } else { "text" };
             }
-            if tag.starts_with("<img") {
-                out.push_str("[图片]\n");
-            }
+
             i = end;
             continue;
         }
         let next = html[i..].find('<').map(|n| i + n).unwrap_or(html.len());
-        push_decoded(&mut out, &html[i..next]);
+        push_decoded(&mut current_buf, &html[i..next]);
         i = next;
     }
-    out
+    flush(&mut blocks, &mut current_buf, current_kind);
+    blocks
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let pos = lower.find(&needle)?;
+    let rest = tag[pos + needle.len()..].trim_start();
+    let first = rest.as_bytes().first().copied()?;
+    let raw = if first == b'"' || first == b'\'' {
+        let quote = first as char;
+        let inner = &rest[1..];
+        let end = inner.find(quote)?;
+        &inner[..end]
+    } else {
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        &rest[..end]
+    };
+    let mut decoded = String::new();
+    push_decoded(&mut decoded, raw);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(80).collect())
+    }
 }
 
 fn skip_block(lower: &str, from: usize, end_tag: &str) -> usize {
@@ -550,12 +1594,16 @@ fn push_decoded(out: &mut String, text: &str) {
             out.push_str(rest);
             return;
         };
+        if end > 16 {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        }
         let entity = &rest[1..end];
-        let ch = decode_entity(entity);
-        if let Some(ch) = ch {
+        if let Some(ch) = decode_entity(entity) {
             out.push(ch);
         } else if entity.starts_with('#') {
-            // Unknown numeric entity: drop the marker rather than showing the raw code.
+            // Unknown numeric entity: drop rather than showing raw code.
         } else {
             out.push('&');
             out.push_str(entity);
@@ -573,7 +1621,18 @@ fn decode_entity(entity: &str) -> Option<char> {
         "gt" => Some('>'),
         "quot" => Some('"'),
         "apos" | "#39" => Some('\''),
-        "nbsp" => Some(' '),
+        "nbsp" | "ensp" | "emsp" | "thinsp" => Some(' '),
+        "mdash" => Some('—'),
+        "ndash" => Some('–'),
+        "hellip" => Some('…'),
+        "ldquo" => Some('“'),
+        "rdquo" => Some('”'),
+        "lsquo" => Some('‘'),
+        "rsquo" => Some('’'),
+        "middot" => Some('·'),
+        "bull" => Some('•'),
+        "copy" => Some('©'),
+        "times" => Some('×'),
         _ => decode_numeric(entity),
     }
 }
@@ -646,15 +1705,17 @@ mod tests {
                 .len(),
             36
         );
-        let session =
-            match parse_login_info(r#"{"succeed":true,"accessToken":"skey-1","webLoginVid":4242}"#)
-                .unwrap()
-            {
-                LoginUpdate::Success(session) => session,
-                other => panic!("{other:?}"),
-            };
+        let session = match parse_login_info(
+            r#"{"succeed":true,"accessToken":"skey-1","refreshToken":"rt-9","webLoginVid":4242}"#,
+        )
+        .unwrap()
+        {
+            LoginUpdate::Success(session) => session,
+            other => panic!("{other:?}"),
+        };
         assert_eq!(session.vid, "4242");
         assert_eq!(session.skey, "skey-1");
+        assert!(session.has_refresh_token());
         assert_eq!(
             parse_login_info(r#"{"succeed":false,"logicCode":"NEED_OTP"}"#).unwrap(),
             LoginUpdate::NeedOtp
@@ -670,45 +1731,74 @@ mod tests {
     }
 
     #[test]
-    fn shelf_accepts_flat_and_nested_books_and_sorts_recent_first() {
+    fn cookie_string_import_parses_all_wr_fields() {
+        let session = Session::from_cookie_string(
+            "Cookie: wr_vid=12345; wr_skey=abc_123; wr_rt=rt_xyz; wr_gid=999",
+        )
+        .unwrap();
+        assert_eq!(session.vid, "12345");
+        assert_eq!(session.skey, "abc_123");
+        assert!(session.has_refresh_token());
+        assert!(session.cookie_header().contains("wr_gid=999"));
+        assert!(Session::from_cookie_string("wr_vid=123").is_err());
+    }
+
+    #[test]
+    fn shelf_accepts_flat_nested_archives_and_progress() {
         let body = r#"{
             "books": [
-                {"bookId":"10","title":"较早","author":"甲","readUpdateTime":1},
+                {"bookId":"10","title":"较早","author":"甲","readUpdateTime":1,"format":"epub"},
                 {"book":{"bookId":"20","title":"较近","author":"乙"},"readUpdateTime":9}
             ],
-            "bookProgress": [{"bookId":"20","progress":42}]
+            "bookProgress": [{"bookId":"20","progress":42,"chapterUid":7,"updateTime":99}],
+            "archive": [{"archiveId":1,"name":"技术书","bookIds":["10","20"]}]
         }"#;
-        let books = parse_shelf(body).unwrap();
-        assert_eq!(books[0].id, "20");
-        assert_eq!(books[0].progress, Some(42));
-        assert_eq!(books[1].title, "较早");
+        let shelf = parse_shelf(body).unwrap();
+        assert_eq!(shelf.books[0].id, "20");
+        assert_eq!(shelf.books[0].progress, Some(42));
+        assert_eq!(shelf.books[0].cloud_chapter_uid, Some(7));
+        assert_eq!(shelf.last_read_book_id.as_deref(), Some("20"));
+        assert_eq!(shelf.archives.len(), 1);
+        assert_eq!(shelf.archives[0].name, "技术书");
+        assert_eq!(shelf.books[1].format.as_deref(), Some("epub"));
     }
 
     #[test]
-    fn chapters_come_from_the_data_envelope() {
-        let body = r#"{"data":[{"bookId":"10","chapters":[
-            {"chapterUid":1,"title":"序","level":1},
-            {"chapterUid":2,"title":"正文","level":2}
+    fn chapters_parse_both_updated_and_chapters_envelopes() {
+        let real_api = r#"{"data":[{"bookId":"10","updated":[
+            {"chapterUid":1,"chapterIdx":1,"title":"序","level":1},
+            {"chapterUid":2,"chapterIdx":2,"title":"正文","level":2}
         ]}]}"#;
-        let chapters = parse_chapters(body).unwrap();
+        let chapters = parse_chapters(real_api).unwrap();
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[1].level, 2);
+        assert_eq!(chapters[1].title, "正文");
+
+        let legacy = r#"{"data":[{"bookId":"10","chapters":[
+            {"chapterUid":5,"title":"Legacy","level":1}
+        ]}]}"#;
+        assert_eq!(parse_chapters(legacy).unwrap()[0].uid, 5);
     }
 
     #[test]
-    fn chapter_html_drops_scripts_and_keeps_paragraphs() {
-        let text =
-            parse_chapter_body("<p>你好</p><script>alert(1)</script><p>世界&amp;你</p><img src=x>")
-                .unwrap();
-        assert_eq!(
-            text.paragraphs,
-            vec![
-                "你好".to_string(),
-                "世界&你".to_string(),
-                "[图片]".to_string()
-            ]
-        );
+    fn chapter_html_drops_scripts_head_and_preserves_structure() {
+        let html = "<head><title>噪声标题</title></head><h2>第一章</h2><p>你好&mdash;世界&amp;你</p><blockquote>引文</blockquote><script>alert(1)</script><img src=x alt=\"示意图\">";
+        let text = parse_chapter_body(html).unwrap();
+        assert!(!text.paragraphs.iter().any(|p| p.contains("噪声标题")));
         assert!(!text.paragraphs.iter().any(|p| p.contains("alert")));
+        assert_eq!(text.blocks[0].kind, "heading");
+        assert_eq!(text.blocks[0].text, "第一章");
+        assert_eq!(text.blocks[1].text, "你好—世界&你");
+        assert_eq!(text.blocks[2].kind, "quote");
+        assert_eq!(text.blocks[3].kind, "image");
+        assert_eq!(text.blocks[3].text, "[图片: 示意图]");
+    }
+
+    #[test]
+    fn chapter_entity_escaped_html_is_decoded() {
+        let escaped = "&lt;p&gt;第一段&lt;/p&gt;&lt;p&gt;第二段&lt;/p&gt;";
+        let text = parse_chapter_body(escaped).unwrap();
+        assert_eq!(text.paragraphs, vec!["第一段", "第二段"]);
     }
 
     #[test]
@@ -727,25 +1817,63 @@ mod tests {
             vid: "1".into(),
             skey: "old".into(),
             name: String::new(),
+            cookies: BTreeMap::new(),
         };
         absorb_cookies(
             &mut session,
-            &[("Set-Cookie".into(), "wr_skey=new; Path=/; HttpOnly".into())],
+            &[
+                ("Set-Cookie".into(), "wr_skey=new; Path=/; HttpOnly".into()),
+                ("Set-Cookie".into(), "wr_rt=rt123; Path=/; HttpOnly".into()),
+            ],
         );
         assert_eq!(session.skey, "new");
         assert_eq!(session.vid, "1");
+        assert!(session.has_refresh_token());
     }
 
     #[test]
-    fn reader_urls_stay_on_the_book_id() {
-        assert!(
-            reader_url("822995")
-                .unwrap()
-                .ends_with("/web/reader/822995")
+    fn reader_urls_use_hashed_book_slug() {
+        assert_eq!(
+            reader_url("43208843").unwrap(),
+            "https://weread.qq.com/web/reader/c9c321c07293508bc9c79df"
         );
         assert!(reader_url("../logout").is_err());
-        let md = chapter_markdown("书", "作者", "第一章", &["一段".into()]);
+        let text = parse_plain_chapter("一段");
+        let md = chapter_markdown("书", "作者", "第一章", &text);
         assert!(md.contains("# 书"));
         assert!(md.contains("## 第一章"));
+    }
+
+    #[test]
+    fn notes_parser_merges_highlights_and_thoughts_and_exports_markdown() {
+        let chapters = vec![Chapter {
+            uid: 3,
+            title: "第三章".into(),
+            level: 1,
+            idx: 3,
+        }];
+        let bm = r#"{"updated":[{"chapterUid":3,"markText":"划线句子","range":"100-120","createTime":10}]}"#;
+        let rv = r#"{"reviews":[{"review":{"type":1,"chapterUid":3,"abstract":"原句","content":"我的想法","range":"200-220","createTime":20}}]}"#;
+        let notes = parse_notes(Some(bm), Some(rv), &chapters);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].chapter_title, "第三章");
+        let md = notes_markdown("测试书", "作者", &notes);
+        assert!(md.contains("> 划线句子"));
+        assert!(md.contains("**想法**：我的想法"));
+    }
+
+    #[test]
+    fn search_results_parse_book_info_and_pagination() {
+        let body = r#"{
+            "books":[{"bookInfo":{"bookId":"822995","title":"三体","author":"刘慈欣","intro":"科幻","newRating":930,"newRatingDetail":{"title":"神作"}},"readingCount":12000}],
+            "totalCount": 50,
+            "hasMore": 1
+        }"#;
+        let page = parse_search_results(body, 0).unwrap();
+        assert_eq!(page.books.len(), 1);
+        assert_eq!(page.books[0].rating.as_deref(), Some("93.0%"));
+        assert_eq!(page.books[0].rating_title.as_deref(), Some("神作"));
+        assert!(page.has_more);
+        assert_eq!(page.next_max_idx, 1);
     }
 }

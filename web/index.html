@@ -8,19 +8,69 @@
   </head>
   <body>
     <header class="bar">
-      <div class="brand">
-        <strong id="brand">微信读书</strong>
+      <div class="brand-wrap">
+        <button id="brand" class="brand-btn" type="button" title="返回书架">微信读书</button>
         <span id="who" class="muted"></span>
       </div>
       <div class="actions">
-        <button id="font-down" type="button" title="减小字号">A-</button>
-        <button id="font-up" type="button" title="增大字号">A+</button>
-        <button id="paper" type="button">纸感</button>
-        <button id="disguise" type="button">伪装</button>
-        <button id="browser" type="button">浏览器</button>
+        <button id="settings-toggle" type="button" title="阅读设置">设置</button>
+        <button id="disguise" type="button" title="伪装模式 (Alt+D)">伪装</button>
+        <button id="browser" type="button" title="在系统浏览器中打开">浏览器</button>
         <button id="logout" type="button" hidden>退出</button>
       </div>
     </header>
+
+    <nav id="tabs" class="tabs" aria-label="主导航">
+      <button id="tab-shelf" class="tab active" type="button" data-tab="shelf">书架</button>
+      <button id="tab-store" class="tab" type="button" data-tab="store">书城</button>
+      <button id="tab-reader" class="tab" type="button" data-tab="reader" hidden>阅读</button>
+    </nav>
+
+    <section id="settings-panel" class="settings-panel" hidden>
+      <div class="settings-row">
+        <span class="settings-label">字号</span>
+        <div class="seg-group">
+          <button id="font-down" type="button">A-</button>
+          <span id="font-value" class="font-value">18px</span>
+          <button id="font-up" type="button">A+</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <span class="settings-label">主题</span>
+        <div class="seg-group" id="theme-group">
+          <button type="button" data-theme="auto">跟随主题</button>
+          <button type="button" data-theme="paper">暖纸</button>
+          <button type="button" data-theme="green">护眼绿</button>
+          <button type="button" data-theme="dark">暗夜</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <span class="settings-label">行距</span>
+        <div class="seg-group" id="lh-group">
+          <button type="button" data-lh="compact">紧凑</button>
+          <button type="button" data-lh="normal">舒适</button>
+          <button type="button" data-lh="loose">宽松</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <span class="settings-label">排版</span>
+        <div class="seg-group">
+          <button id="indent-toggle" type="button">首行缩进：开</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <span class="settings-label">伪装标题</span>
+        <div class="disguise-edit">
+          <input id="disguise-input" type="text" maxlength="40" placeholder="工作记录.docx" />
+          <button id="disguise-save" type="button">保存</button>
+        </div>
+      </div>
+      <div class="settings-row settings-footer">
+        <button id="clear-cache" type="button">清理本地章节缓存</button>
+        <button id="settings-close" type="button">收起</button>
+      </div>
+    </section>
+
     <p id="banner" class="banner" hidden></p>
     <main id="main"></main>
     <script src="./app.js"></script>
