@@ -110,6 +110,39 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Encodes raw bytes to standard Base64 (used for `data:<mime>;base64,...` image URLs).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Encodes a WeChat Read book ID or chapter UID into the web reader slug/hash.
 ///
 /// Used both for opening `https://weread.qq.com/web/reader/<hash>` in the browser
@@ -340,8 +373,12 @@ mod tests {
     fn base64_decodes_standard_and_urlsafe_utf8() {
         let bytes = base64_decode("5L2g5aW977yM5LiW55WM").unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap(), "你好，世界");
+        assert_eq!(base64_encode("你好，世界".as_bytes()), "5L2g5aW977yM5LiW55WM");
         let bytes = base64_decode("SGVsbG8=").unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap(), "Hello");
+        assert_eq!(base64_encode(b"Hello"), "SGVsbG8=");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
     }
 
     #[test]

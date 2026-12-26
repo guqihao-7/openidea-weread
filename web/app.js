@@ -998,10 +998,112 @@ function renderChapter(message, restoreScroll = true) {
   }
 }
 
+const imageDataCache = new Map(); // url -> dataUrl
+const imageErrorCache = new Map(); // url -> message
+const imageQueue = [];
+const imagePending = new Set();
+let imageActiveCount = 0;
+const MAX_CONCURRENT_IMAGES = 2;
+
+function enqueueImageFetch(url, force = false) {
+  if (!url) return;
+  if (!force && (imageDataCache.has(url) || imagePending.has(url))) return;
+  if (force) {
+    imageDataCache.delete(url);
+    imageErrorCache.delete(url);
+  }
+  imagePending.add(url);
+  imageQueue.push(url);
+  drainImageQueue();
+}
+
+function drainImageQueue() {
+  while (imageActiveCount < MAX_CONCURRENT_IMAGES && imageQueue.length > 0) {
+    const url = imageQueue.shift();
+    if (!url) continue;
+    imageActiveCount += 1;
+    post({ type: "fetch-image", url });
+  }
+}
+
+function openImageLightbox(dataUrl, caption) {
+  closeImageLightbox();
+  const overlay = el("div", "lightbox");
+  overlay.id = "image-lightbox";
+  const closeBtn = el("button", "lightbox-close", "关闭 ×");
+  closeBtn.addEventListener("click", closeImageLightbox);
+  const img = document.createElement("img");
+  img.className = "lightbox-img";
+  img.src = dataUrl;
+  img.alt = caption || "插图";
+  img.addEventListener("click", (event) => {
+    event.stopPropagation();
+    img.classList.toggle("zoomed");
+  });
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) closeImageLightbox();
+  });
+  overlay.append(closeBtn, img);
+  if (caption) {
+    overlay.append(el("p", "lightbox-caption", caption));
+  }
+  document.body.append(overlay);
+}
+
+function closeImageLightbox() {
+  const existing = document.querySelector("#image-lightbox");
+  if (existing) existing.remove();
+}
+
+function populateFigure(figure, url, alt) {
+  figure.replaceChildren();
+  const cached = imageDataCache.get(url);
+  if (cached) {
+    const img = document.createElement("img");
+    img.className = "chapter-img";
+    img.src = cached;
+    img.alt = alt || "插图";
+    img.title = "点击放大查看";
+    img.addEventListener("click", () => openImageLightbox(cached, alt || ""));
+    figure.append(img);
+    if (alt) figure.append(el("figcaption", "chapter-caption", alt));
+    figure.append(el("span", "disguise-img-fallback muted", "[附图]"));
+    return;
+  }
+
+  const errMsg = imageErrorCache.get(url);
+  if (errMsg) {
+    const box = el("div", "img-placeholder img-error-box");
+    box.append(el("span", null, alt ? `${alt}（${errMsg}）` : errMsg));
+    const retry = el("button", null, "重试加载");
+    retry.addEventListener("click", () => {
+      imageErrorCache.delete(url);
+      populateFigure(figure, url, alt);
+      enqueueImageFetch(url, true);
+    });
+    box.append(retry);
+    figure.append(box);
+    return;
+  }
+
+  const loading = el("div", "img-placeholder", alt ? `正在加载插图：${alt}…` : "正在加载插图…");
+  figure.append(loading);
+  enqueueImageFetch(url);
+}
+
+function refreshFiguresForUrl(url) {
+  for (const figure of document.querySelectorAll("figure.chapter-figure")) {
+    if (figure.dataset.imgSrc === url) {
+      populateFigure(figure, url, figure.dataset.imgAlt || "");
+    }
+  }
+}
+
 function appendHighlightedText(parent, text, query) {
+  if (!text) return;
   const q = (query || "").trim();
   if (!q) {
-    parent.textContent = text;
+    parent.append(document.createTextNode(text));
     return;
   }
   const lower = text.toLowerCase();
@@ -1030,15 +1132,64 @@ function renderChapterBlocks(container, message, query) {
       : (message.paragraphs || []).map((text) => ({ kind: "text", text }));
 
   for (const block of blocks) {
+    if (block.kind === "image") {
+      if (block.src) {
+        const figure = el("figure", "chapter-figure");
+        figure.dataset.imgSrc = block.src;
+        figure.dataset.imgAlt = block.alt || "";
+        populateFigure(figure, block.src, block.alt || "");
+        container.append(figure);
+      } else {
+        container.append(el("p", "img-placeholder", block.text || "[图片]"));
+      }
+      continue;
+    }
+
     let node;
     if (block.kind === "heading") node = document.createElement("h2");
     else if (block.kind === "subheading") node = document.createElement("h3");
     else if (block.kind === "quote") node = document.createElement("blockquote");
-    else if (block.kind === "image") node = el("p", "img-placeholder");
     else node = document.createElement("p");
 
-    appendHighlightedText(node, block.text || "", query);
-    container.append(node);
+    if (Array.isArray(block.parts) && block.parts.length > 0) {
+      const noteSlot = el("div", "footnote-slot");
+      noteSlot.hidden = true;
+      for (const part of block.parts) {
+        if (part.kind === "footnote") {
+          const btn = el("button", "footnote-btn", "注");
+          btn.type = "button";
+          btn.title = part.text;
+          btn.addEventListener("click", () => {
+            const sameOpen = !noteSlot.hidden && noteSlot.dataset.activeNote === part.text;
+            if (sameOpen) {
+              noteSlot.hidden = true;
+              noteSlot.dataset.activeNote = "";
+              return;
+            }
+            noteSlot.hidden = false;
+            noteSlot.dataset.activeNote = part.text;
+            noteSlot.replaceChildren();
+            const card = el("div", "footnote-card");
+            const textSpan = el("span", "footnote-text", `注：${part.text}`);
+            const closeBtn = el("button", "footnote-close", "×");
+            closeBtn.type = "button";
+            closeBtn.addEventListener("click", () => {
+              noteSlot.hidden = true;
+              noteSlot.dataset.activeNote = "";
+            });
+            card.append(textSpan, closeBtn);
+            noteSlot.append(card);
+          });
+          node.append(btn);
+        } else {
+          appendHighlightedText(node, part.text || "", query);
+        }
+      }
+      container.append(node, noteSlot);
+    } else {
+      appendHighlightedText(node, block.text || "", query);
+      container.append(node);
+    }
   }
 }
 
@@ -1288,6 +1439,27 @@ function onMessage(raw) {
       renderChapter(message, true);
       break;
 
+    case "image-data":
+      imageActiveCount = Math.max(0, imageActiveCount - 1);
+      imagePending.delete(message.url);
+      if (message.url && message.dataUrl) {
+        imageDataCache.set(message.url, message.dataUrl);
+        imageErrorCache.delete(message.url);
+        refreshFiguresForUrl(message.url);
+      }
+      drainImageQueue();
+      break;
+
+    case "image-error":
+      imageActiveCount = Math.max(0, imageActiveCount - 1);
+      imagePending.delete(message.url);
+      if (message.url) {
+        imageErrorCache.set(message.url, message.message || "图片加载失败");
+        refreshFiguresForUrl(message.url);
+      }
+      drainImageQueue();
+      break;
+
     case "notes":
       if (isStale(message, "notes")) return;
       state.notesLoading = false;
@@ -1499,6 +1671,10 @@ document.addEventListener("keydown", (event) => {
     target instanceof HTMLSelectElement;
 
   if (event.key === "Escape") {
+    if (document.querySelector("#image-lightbox")) {
+      closeImageLightbox();
+      return;
+    }
     if (!settingsPanel.hidden) {
       settingsPanel.hidden = true;
       return;

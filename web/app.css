@@ -756,6 +756,145 @@ body.indent .chapter-body p {
   font-size: 12px;
 }
 
+.img-error-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.chapter-figure {
+  margin: 1em 0;
+  text-align: center;
+}
+
+.chapter-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  border-radius: 6px;
+  cursor: zoom-in;
+  background: var(--surface-elevated);
+}
+
+.chapter-caption {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.disguise-img-fallback {
+  display: none;
+}
+
+/* Inline footnotes */
+.footnote-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: super;
+  margin: 0 2px;
+  padding: 0 4px;
+  min-width: 18px;
+  height: 16px;
+  font-family: var(--openidea-font-ui, sans-serif);
+  font-size: 10px;
+  line-height: 1;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  text-indent: 0;
+  cursor: pointer;
+}
+
+.footnote-btn:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.footnote-slot {
+  margin: -0.35em 0 0.85em;
+}
+
+.footnote-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  border-left: 3px solid var(--accent);
+  font-family: var(--openidea-font-ui, sans-serif);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-fg);
+}
+
+.footnote-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.footnote-close {
+  padding: 0 6px;
+  border: none;
+  background: transparent;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+
+/* Image zoom lightbox */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 99;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.82);
+  overflow: auto;
+}
+
+.lightbox-close {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.lightbox-img {
+  max-width: 96%;
+  max-height: 84vh;
+  object-fit: contain;
+  border-radius: 6px;
+  cursor: zoom-in;
+  background: #ffffff;
+}
+
+.lightbox-img.zoomed {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+
+.lightbox-caption {
+  margin: 0;
+  color: #e5e7eb;
+  font-size: 12px;
+  max-width: 44em;
+  text-align: center;
+}
+
 .empty-card {
   padding: 16px;
   border-radius: 8px;
@@ -790,6 +929,12 @@ body.disguise .actions button:not(#disguise),
 body.disguise .reader-nav,
 body.disguise .reader-meta-bar,
 body.disguise .reader-footer,
-body.disguise .find-bar {
+body.disguise .find-bar,
+body.disguise .chapter-img,
+body.disguise .chapter-caption {
   display: none !important;
+}
+
+body.disguise .disguise-img-fallback {
+  display: inline;
 }

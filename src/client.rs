@@ -158,10 +158,39 @@ pub struct Chapter {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InlinePart {
+    /// One of `"text"` or `"footnote"`.
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChapterBlock {
     /// One of `"heading"`, `"subheading"`, `"quote"`, `"image"`, `"text"`.
     pub kind: String,
     pub text: String,
+    /// Inline segments when a paragraph contains embedded footnotes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<InlinePart>,
+    /// Remote image URL (`https://...`) when `kind == "image"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
+    /// Optional image caption / alt text when `kind == "image"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+}
+
+impl ChapterBlock {
+    pub fn plain(kind: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            text: text.into(),
+            parts: Vec::new(),
+            src: None,
+            alt: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -998,10 +1027,7 @@ pub fn parse_plain_chapter(text: &str) -> ChapterText {
     }
     let blocks = split_plain(trimmed)
         .into_iter()
-        .map(|p| ChapterBlock {
-            kind: "text".into(),
-            text: p,
-        })
+        .map(|p| ChapterBlock::plain("text", p))
         .collect();
     limit_blocks(blocks, false)
 }
@@ -1266,7 +1292,19 @@ pub fn chapter_markdown(book: &str, author: &str, chapter: &str, text: &ChapterT
                     out.push_str("*\n\n");
                 }
                 _ => {
-                    out.push_str(&block.text);
+                    if !block.parts.is_empty() {
+                        for part in &block.parts {
+                            if part.kind == "footnote" {
+                                out.push_str("（注：");
+                                out.push_str(&part.text);
+                                out.push('）');
+                            } else {
+                                out.push_str(&part.text);
+                            }
+                        }
+                    } else {
+                        out.push_str(&block.text);
+                    }
                     out.push_str("\n\n");
                 }
             }
@@ -1374,17 +1412,11 @@ fn blocks_from_content(content: &Value) -> ChapterText {
             for item in items {
                 if let Some(text) = item.as_str() {
                     for line in split_plain(text) {
-                        blocks.push(ChapterBlock {
-                            kind: "text".into(),
-                            text: line,
-                        });
+                        blocks.push(ChapterBlock::plain("text", line));
                     }
                 } else if let Some(text) = item.get("text").and_then(Value::as_str) {
                     for line in split_plain(text) {
-                        blocks.push(ChapterBlock {
-                            kind: "text".into(),
-                            text: line,
-                        });
+                        blocks.push(ChapterBlock::plain("text", line));
                     }
                 }
             }
@@ -1402,6 +1434,87 @@ fn blocks_from_content(content: &Value) -> ChapterText {
 pub fn blocks_from_html(html: &str) -> ChapterText {
     let blocks = html_to_blocks(html);
     limit_blocks(blocks, false)
+}
+
+/// Validates and normalizes a remote image URL extracted from chapter HTML.
+pub fn normalize_image_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        // Upgrade HTTP image URLs to HTTPS because OpenIDEA `net:<host>` grants HTTPS.
+        format!("https://{rest}")
+    } else if trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    let host = url_host(&normalized)?;
+    if host.is_empty() || host == "localhost" || host.starts_with("127.") || host.starts_with('[') {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Returns true only when the URL belongs to `weread.qq.com` or `*.weread.qq.com`
+/// so session cookies are never forwarded to third-party hosts.
+pub fn is_weread_cookie_host(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    host == "weread.qq.com" || host.ends_with(".weread.qq.com")
+}
+
+/// Extracts the lowercased hostname (without port) from an `https://` URL.
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = host_port.split(':').next()?.trim().to_ascii_lowercase();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// Determines the image MIME type from HTTP headers or magic bytes.
+pub fn image_mime_type(headers: &[(String, String)], body: &[u8]) -> &'static str {
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            let ct = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            match ct.as_str() {
+                "image/png" => return "image/png",
+                "image/jpeg" | "image/jpg" => return "image/jpeg",
+                "image/gif" => return "image/gif",
+                "image/webp" => return "image/webp",
+                "image/svg+xml" => return "image/svg+xml",
+                "image/avif" => return "image/avif",
+                "image/bmp" => return "image/bmp",
+                _ => {}
+            }
+        }
+    }
+    if body.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if body.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if body.starts_with(b"GIF87a") || body.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if body.len() >= 12 && &body[..4] == b"RIFF" && &body[8..12] == b"WEBP" {
+        "image/webp"
+    } else if body.starts_with(b"<svg") || body.starts_with(b"<?xml") {
+        "image/svg+xml"
+    } else {
+        "image/jpeg"
+    }
 }
 
 fn limit_blocks(mut blocks: Vec<ChapterBlock>, encrypted: bool) -> ChapterText {
@@ -1435,23 +1548,160 @@ fn split_plain(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn flush_paragraph(
+    blocks: &mut Vec<ChapterBlock>,
+    parts: &mut Vec<InlinePart>,
+    buf: &mut String,
+    kind: &str,
+) {
+    if parts.is_empty() {
+        for line in split_plain(buf) {
+            blocks.push(ChapterBlock::plain(kind, line));
+        }
+        buf.clear();
+        return;
+    }
+
+    if !buf.is_empty() {
+        let text = collapse_inline_whitespace(buf);
+        if !text.is_empty() {
+            parts.push(InlinePart {
+                kind: "text".into(),
+                text,
+            });
+        }
+        buf.clear();
+    }
+
+    // Trim leading/trailing whitespace on the outer text parts of this paragraph.
+    if let Some(first) = parts.first_mut()
+        && first.kind == "text"
+    {
+        first.text = first.text.trim_start().to_string();
+    }
+    if let Some(last) = parts.last_mut()
+        && last.kind == "text"
+    {
+        last.text = last.text.trim_end().to_string();
+    }
+    parts.retain(|p| !p.text.is_empty());
+
+    let plain: String = parts
+        .iter()
+        .filter(|p| p.kind == "text")
+        .map(|p| p.text.as_str())
+        .collect();
+    let plain = plain.trim().to_string();
+    let has_footnote = parts.iter().any(|p| p.kind == "footnote");
+
+    if !plain.is_empty() || has_footnote {
+        blocks.push(ChapterBlock {
+            kind: kind.to_string(),
+            text: if plain.is_empty() {
+                "注释".into()
+            } else {
+                plain
+            },
+            parts: if has_footnote {
+                std::mem::take(parts)
+            } else {
+                Vec::new()
+            },
+            src: None,
+            alt: None,
+        });
+    }
+    parts.clear();
+}
+
+fn collapse_inline_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_nl = false;
+    for ch in s.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_nl {
+                prev_nl = true;
+            }
+        } else {
+            prev_nl = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_footnote_img(tag_raw: &str) -> bool {
+    if extract_html_attr(tag_raw, "data-wr-footernote", 2000).is_some() {
+        return true;
+    }
+    if let Some(cls) = extract_html_attr(tag_raw, "class", 256) {
+        let lower = cls.to_ascii_lowercase();
+        if lower.contains("qqreader-footnote")
+            || lower.contains("footnote")
+            || lower.contains("footernote")
+        {
+            return true;
+        }
+    }
+    for attr in ["src", "data-src"] {
+        if let Some(src) = extract_html_attr(tag_raw, attr, 2048) {
+            let lower = src.to_ascii_lowercase();
+            if lower.contains("zhu_black")
+                || lower.contains("zhu_white")
+                || lower.contains("footernote")
+                || lower.contains("footnote")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_img_src(tag_raw: &str) -> Option<String> {
+    let data_src = extract_html_attr(tag_raw, "data-src", 2048);
+    let src = extract_html_attr(tag_raw, "src", 2048);
+    data_src
+        .as_deref()
+        .and_then(normalize_image_url)
+        .or_else(|| src.as_deref().and_then(normalize_image_url))
+}
+
+fn extract_svg_images(svg_slice: &str, blocks: &mut Vec<ChapterBlock>) {
+    let lower = svg_slice.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<image") {
+        let start = pos + rel;
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        let tag_raw = &svg_slice[start..end];
+        let src = extract_html_attr(tag_raw, "xlink:href", 2048)
+            .or_else(|| extract_html_attr(tag_raw, "href", 2048))
+            .as_deref()
+            .and_then(normalize_image_url);
+        if let Some(url) = src {
+            blocks.push(ChapterBlock {
+                kind: "image".into(),
+                text: "[插图]".into(),
+                parts: Vec::new(),
+                src: Some(url),
+                alt: None,
+            });
+        }
+        pos = end;
+    }
+}
+
 fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
     let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
     let mut blocks: Vec<ChapterBlock> = Vec::new();
     let mut current_kind = "text";
     let mut current_buf = String::new();
+    let mut current_parts: Vec<InlinePart> = Vec::new();
     let mut in_blockquote = false;
-
-    let flush = |blocks: &mut Vec<ChapterBlock>, buf: &mut String, kind: &str| {
-        for line in split_plain(buf) {
-            blocks.push(ChapterBlock {
-                kind: kind.to_string(),
-                text: line,
-            });
-        }
-        buf.clear();
-    };
 
     let mut i = 0;
     while i < bytes.len() {
@@ -1469,7 +1719,9 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
                 i = skip_block(&lower, i, "</style>");
                 continue;
             }
-            if rest.starts_with("<head") && matches!(rest.as_bytes().get(5), Some(b'>' | b' ' | b'\n' | b'\t')) {
+            if rest.starts_with("<head")
+                && matches!(rest.as_bytes().get(5), Some(b'>' | b' ' | b'\n' | b'\t'))
+            {
                 i = skip_block(&lower, i, "</head>");
                 continue;
             }
@@ -1478,7 +1730,10 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
                 continue;
             }
             if rest.starts_with("<svg") {
-                i = skip_block(&lower, i, "</svg>");
+                let end = skip_block(&lower, i, "</svg>");
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
+                extract_svg_images(&html[i..end], &mut blocks);
+                i = end;
                 continue;
             }
 
@@ -1490,39 +1745,77 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
             let tag_raw = &html[i..end];
 
             if tag_lower.starts_with("<h1") || tag_lower.starts_with("<h2") {
-                flush(&mut blocks, &mut current_buf, current_kind);
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
                 current_kind = "heading";
             } else if tag_lower.starts_with("<h3")
                 || tag_lower.starts_with("<h4")
                 || tag_lower.starts_with("<h5")
                 || tag_lower.starts_with("<h6")
             {
-                flush(&mut blocks, &mut current_buf, current_kind);
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
                 current_kind = "subheading";
             } else if tag_lower.starts_with("</h") {
-                flush(&mut blocks, &mut current_buf, current_kind);
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
                 current_kind = if in_blockquote { "quote" } else { "text" };
             } else if tag_lower.starts_with("<blockquote") {
-                flush(&mut blocks, &mut current_buf, current_kind);
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
                 in_blockquote = true;
                 current_kind = "quote";
             } else if tag_lower.starts_with("</blockquote") {
-                flush(&mut blocks, &mut current_buf, current_kind);
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
                 in_blockquote = false;
                 current_kind = "text";
             } else if tag_lower.starts_with("<img") {
-                flush(&mut blocks, &mut current_buf, current_kind);
-                let alt = extract_html_attr(tag_raw, "alt");
-                let label = match alt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(a) => format!("[图片: {a}]"),
-                    None => "[图片]".into(),
-                };
-                blocks.push(ChapterBlock {
-                    kind: "image".into(),
-                    text: label,
-                });
+                if is_footnote_img(tag_raw) {
+                    let note = extract_html_attr(tag_raw, "data-wr-footernote", 2000)
+                        .or_else(|| extract_html_attr(tag_raw, "alt", 2000))
+                        .or_else(|| extract_html_attr(tag_raw, "title", 2000));
+                    if let Some(note_text) = note {
+                        let before = collapse_inline_whitespace(&current_buf);
+                        if !before.is_empty() {
+                            current_parts.push(InlinePart {
+                                kind: "text".into(),
+                                text: before,
+                            });
+                        }
+                        current_buf.clear();
+                        current_parts.push(InlinePart {
+                            kind: "footnote".into(),
+                            text: note_text,
+                        });
+                    }
+                } else {
+                    flush_paragraph(
+                        &mut blocks,
+                        &mut current_parts,
+                        &mut current_buf,
+                        current_kind,
+                    );
+                    let src = extract_img_src(tag_raw);
+                    let alt = extract_html_attr(tag_raw, "alt", 240);
+                    let label = match alt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(a) => format!("[图片: {a}]"),
+                        None => "[图片]".into(),
+                    };
+                    blocks.push(ChapterBlock {
+                        kind: "image".into(),
+                        text: label,
+                        parts: Vec::new(),
+                        src,
+                        alt,
+                    });
+                }
             } else if tag_lower.starts_with("<br") {
-                current_buf.push('\n');
+                if current_parts.is_empty() {
+                    current_buf.push('\n');
+                } else {
+                    flush_paragraph(
+                        &mut blocks,
+                        &mut current_parts,
+                        &mut current_buf,
+                        current_kind,
+                    );
+                }
             } else if tag_lower.starts_with("<p")
                 || tag_lower.starts_with("</p")
                 || tag_lower.starts_with("<div")
@@ -1536,7 +1829,7 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
                 || tag_lower.starts_with("<section")
                 || tag_lower.starts_with("</section")
             {
-                flush(&mut blocks, &mut current_buf, current_kind);
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
                 current_kind = if in_blockquote { "quote" } else { "text" };
             }
 
@@ -1547,14 +1840,26 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
         push_decoded(&mut current_buf, &html[i..next]);
         i = next;
     }
-    flush(&mut blocks, &mut current_buf, current_kind);
+    flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
     blocks
 }
 
-fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+fn extract_html_attr(tag: &str, attr_name: &str, max_chars: usize) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
     let needle = format!("{attr_name}=");
-    let pos = lower.find(&needle)?;
+    let bytes = lower.as_bytes();
+    let mut search_from = 0;
+    let pos = loop {
+        let rel = lower[search_from..].find(&needle)?;
+        let candidate = search_from + rel;
+        let boundary_ok = candidate == 0
+            || bytes[candidate - 1].is_ascii_whitespace()
+            || bytes[candidate - 1] == b'<';
+        if boundary_ok {
+            break candidate;
+        }
+        search_from = candidate + 1;
+    };
     let rest = tag[pos + needle.len()..].trim_start();
     let first = rest.as_bytes().first().copied()?;
     let raw = if first == b'"' || first == b'\'' {
@@ -1574,7 +1879,7 @@ fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.chars().take(80).collect())
+        Some(trimmed.chars().take(max_chars).collect())
     }
 }
 
@@ -1792,6 +2097,39 @@ mod tests {
         assert_eq!(text.blocks[2].kind, "quote");
         assert_eq!(text.blocks[3].kind, "image");
         assert_eq!(text.blocks[3].text, "[图片: 示意图]");
+    }
+
+    #[test]
+    fn inline_footnotes_stay_in_paragraph_and_real_images_keep_urls() {
+        let html = r#"<p>21. 伊里亚（绰号：“火药桶<img class="qqreader-footnote" src="https://cdn.weread.qq.com/zhu_black.png" alt="“火药桶”为俄语习语，喻指性情暴躁的人。" />中尉”）——警察分局副局长。</p>
+            <img data-src="https://res.weread.qq.com/wrepub/epub_3300012345_long_path_segment/OEBPS/Images/character_relationship_map.jpg" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="人物关系图" />
+            <svg viewBox="0 0 100 100"><image xlink:href="https://wfqqreader-1252317822.image.myqcloud.com/cover/diagram.png" /></svg>"#;
+        let text = parse_chapter_body(html).unwrap();
+        assert_eq!(text.blocks.len(), 3);
+        // Footnote did NOT split the paragraph!
+        assert_eq!(text.blocks[0].kind, "text");
+        assert_eq!(
+            text.blocks[0].text,
+            "21. 伊里亚（绰号：“火药桶中尉”）——警察分局副局长。"
+        );
+        assert_eq!(text.blocks[0].parts.len(), 3);
+        assert_eq!(text.blocks[0].parts[1].kind, "footnote");
+        assert!(text.blocks[0].parts[1].text.contains("俄语习语"));
+
+        // Real image preserved full long URL (>80 chars) from data-src!
+        assert_eq!(text.blocks[1].kind, "image");
+        assert_eq!(
+            text.blocks[1].src.as_deref(),
+            Some("https://res.weread.qq.com/wrepub/epub_3300012345_long_path_segment/OEBPS/Images/character_relationship_map.jpg")
+        );
+        assert_eq!(text.blocks[1].alt.as_deref(), Some("人物关系图"));
+
+        // SVG <image xlink:href> extracted as real image!
+        assert_eq!(text.blocks[2].kind, "image");
+        assert_eq!(
+            text.blocks[2].src.as_deref(),
+            Some("https://wfqqreader-1252317822.image.myqcloud.com/cover/diagram.png")
+        );
     }
 
     #[test]

@@ -16,17 +16,18 @@ use openidea_plugin::{
 use serde_json::{Value, json};
 
 use crate::client::{
-    Chapter, ChapterText, LOGIN_POLL_MS, LoginUpdate, Prefs, READ_TIMEOUT_MS, Session,
+    Chapter, ChapterText, LOGIN_POLL_MS, LoginUpdate, Prefs, READ_TIMEOUT_MS, Session, USER_AGENT,
     absorb_cookies, anonymous_headers, auth_headers, book_info_url, book_progress_url,
     bookmark_list_urls, chapter_list_body, chapter_list_urls, chapter_markdown, chapter_shard_body,
-    chapter_shard_url, confirm_url, extract_cookies, is_renewal_dead, legacy_chapter_urls,
-    login_info_url, login_uid_url, notes_markdown, parse_book_info, parse_book_progress,
-    parse_chapter_body, parse_chapters, parse_login_info, parse_login_uid, parse_notes,
-    parse_plain_chapter, parse_search_results, parse_shelf, parse_user_name, reader_url,
-    renewal_body, renewal_succeeded, renewal_url, review_list_urls, search_books_url,
-    shelf_add_body, shelf_add_url, shelf_urls, site_url, unauthorized, user_info_urls, valid_id,
+    chapter_shard_url, confirm_url, extract_cookies, image_mime_type, is_renewal_dead,
+    is_weread_cookie_host, legacy_chapter_urls, login_info_url, login_uid_url, normalize_image_url,
+    notes_markdown, parse_book_info, parse_book_progress, parse_chapter_body, parse_chapters,
+    parse_login_info, parse_login_uid, parse_notes, parse_plain_chapter, parse_search_results,
+    parse_shelf, parse_user_name, reader_url, renewal_body, renewal_succeeded, renewal_url,
+    review_list_urls, search_books_url, shelf_add_body, shelf_add_url, shelf_urls, site_url,
+    unauthorized, url_host, user_info_urls, valid_id,
 };
-use crate::crypto::{decode_shard, verify_shard};
+use crate::crypto::{base64_encode, decode_shard, verify_shard};
 use crate::qr;
 
 const VIEW: &str = "weread";
@@ -38,11 +39,13 @@ const PROGRESS_PREFIX: &str = "progress.";
 const SCROLL_PREFIX: &str = "scroll.";
 const CLOUD_PREFIX: &str = "cloud.";
 const READING_KEY: &str = "reading";
-const CACHE_CHAPTER_PREFIX: &str = "cache.ch.";
+const CACHE_CHAPTER_PREFIX: &str = "cache.ch2.";
 const CACHE_INDEX_KEY: &str = "cache.index";
 const CACHE_TOC_PREFIX: &str = "cache.toc.";
 const CACHE_FORMAT_PREFIX: &str = "cache.fmt.";
 const MAX_CACHED_CHAPTERS: usize = 40;
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const IMAGE_TIMEOUT_MS: u32 = 8_000;
 
 #[derive(Default)]
 pub struct Weread;
@@ -230,6 +233,7 @@ fn dispatch(text: &str) -> Result<Value, String> {
             request.get("force").and_then(Value::as_bool).unwrap_or(false),
         ),
         "chapter" => chapter(&request),
+        "fetch-image" => fetch_image(request.get("url").and_then(Value::as_str).unwrap_or("")),
         "save-scroll" => save_scroll(&request),
         "notes" => notes(request.get("bookId").and_then(Value::as_str).unwrap_or("")),
         "export-notes" => export_notes(&request),
@@ -672,6 +676,68 @@ fn chapter(request: &Value) -> Result<Value, String> {
         "truncated": text.truncated,
         "fromCache": from_cache,
         "scrollRatio": scroll_ratio,
+    }))
+}
+
+fn fetch_image(raw_url: &str) -> Result<Value, String> {
+    let Some(url) = normalize_image_url(raw_url) else {
+        return Ok(json!({
+            "type": "image-error",
+            "url": raw_url,
+            "message": "图片地址无效",
+        }));
+    };
+    let mut request = HttpRequest::get(&url)
+        .header("User-Agent", USER_AGENT)
+        .header("Referer", "https://weread.qq.com/")
+        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+    if is_weread_cookie_host(&url)
+        && let Ok(Some(session)) = load_session()
+    {
+        request = request.header("Cookie", &session.cookie_header());
+    }
+    request.timeout_ms = Some(IMAGE_TIMEOUT_MS);
+
+    let response = match host::fetch(&request) {
+        Ok(res) => res,
+        Err(err) => {
+            let msg = err.to_string();
+            let denied = msg.contains("denied") || msg.contains("net:");
+            let host_name = url_host(&url).unwrap_or_default();
+            let friendly = if denied {
+                format!("图片域名 {host_name} 未获网络权限，请在 设置 › 插件 › 微信读书 中允许")
+            } else {
+                format!("图片加载失败：{msg}")
+            };
+            return Ok(json!({
+                "type": "image-error",
+                "url": raw_url,
+                "message": friendly,
+                "needsPermission": denied,
+            }));
+        }
+    };
+
+    if !(200..300).contains(&response.status) || response.body.is_empty() {
+        return Ok(json!({
+            "type": "image-error",
+            "url": raw_url,
+            "message": format!("图片请求失败（HTTP {}）", response.status),
+        }));
+    }
+    if response.body.len() > MAX_IMAGE_BYTES {
+        return Ok(json!({
+            "type": "image-error",
+            "url": raw_url,
+            "message": "图片体积过大，请点击「浏览器」查看原图",
+        }));
+    }
+    let mime = image_mime_type(&response.headers, &response.body);
+    let data_url = format!("data:{mime};base64,{}", base64_encode(&response.body));
+    Ok(json!({
+        "type": "image-data",
+        "url": raw_url,
+        "dataUrl": data_url,
     }))
 }
 
@@ -1730,5 +1796,47 @@ mod tests {
         let reply = message(&mut Weread, &host, json!({"type": "start-login"}));
         assert_eq!(reply["type"], "error");
         assert!(reply["message"].as_str().unwrap().contains("网络权限"));
+    }
+
+    #[test]
+    fn fetch_image_proxies_to_data_url_and_scopes_cookies() {
+        let host = MockHost::install().with_capabilities(&[
+            "storage",
+            "net:res.weread.qq.com",
+            "net:wfqqreader-1252317822.image.myqcloud.com",
+        ]);
+        host::storage::set(
+            SESSION_KEY,
+            &json!({"vid":"7","skey":"secret-skey","name":"读者"}).to_string(),
+        )
+        .unwrap();
+        host.on_fetch(|request| {
+            let has_cookie = request.headers.iter().any(|(k, _)| k == "Cookie");
+            if request.url.contains("res.weread.qq.com") {
+                assert!(has_cookie, "weread subdomain should include session cookie");
+            } else {
+                assert!(!has_cookie, "third-party CDN must not receive session cookie");
+            }
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+            })
+        });
+        let mut plugin = Weread;
+        let r1 = message(
+            &mut plugin,
+            &host,
+            json!({"type": "fetch-image", "url": "https://res.weread.qq.com/img/a.png"}),
+        );
+        assert_eq!(r1["type"], "image-data", "{r1}");
+        assert!(r1["dataUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        let r2 = message(
+            &mut plugin,
+            &host,
+            json!({"type": "fetch-image", "url": "https://wfqqreader-1252317822.image.myqcloud.com/b.png"}),
+        );
+        assert_eq!(r2["type"], "image-data", "{r2}");
     }
 }
