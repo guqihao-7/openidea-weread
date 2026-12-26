@@ -45,8 +45,11 @@ const CACHE_INDEX_KEY: &str = "cache.index";
 const CACHE_TOC_PREFIX: &str = "cache.toc.";
 const CACHE_FORMAT_PREFIX: &str = "cache.fmt.";
 const MAX_CACHED_CHAPTERS: usize = 40;
-const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
-const IMAGE_TIMEOUT_MS: u32 = 8_000;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const SINGLE_MSG_IMAGE_BYTES: usize = 3 * 1024 * 1024;
+/// Exact multiple of 3 bytes so every Base64 chunk decodes independently without mid-stream padding.
+const IMAGE_RAW_CHUNK_BYTES: usize = 1_536 * 1024;
+const IMAGE_TIMEOUT_MS: u32 = 20_000;
 
 #[derive(Default)]
 pub struct Weread;
@@ -780,34 +783,63 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
             "message": "图片地址无效",
         }));
     };
-    let mut request = HttpRequest::get(&url)
-        .header("User-Agent", USER_AGENT)
-        .header("Referer", "https://weread.qq.com/")
-        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
-    if is_weread_cookie_host(&url)
-        && let Ok(Some(session)) = load_session()
-    {
-        request = request.header("Cookie", &session.cookie_header());
-    }
-    request.timeout_ms = Some(IMAGE_TIMEOUT_MS);
+    let task = host::begin_task("微信读书: 加载插图", false);
+    task.report(0, None, Some("正在下载插图…"));
 
-    let response = match host::fetch(&request) {
+    let build_req = |target: &str| {
+        let mut request = HttpRequest::get(target)
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", "https://weread.qq.com/")
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+        if is_weread_cookie_host(target)
+            && let Ok(Some(session)) = load_session()
+        {
+            request = request.header("Cookie", &session.cookie_header());
+        }
+        request.timeout_ms = Some(IMAGE_TIMEOUT_MS);
+        request
+    };
+
+    let cos_fallback_url = (!url.contains('?')
+        && url_host(&url).is_some_and(|h| h.ends_with(".myqcloud.com")))
+    .then(|| format!("{url}?imageMogr2/thumbnail/2400x2400>/quality/85"));
+
+    let mut response = match host::fetch(&build_req(&url)) {
         Ok(res) => res,
         Err(err) => {
             let msg = err.to_string();
-            let denied = msg.contains("denied") || msg.contains("net:");
-            let host_name = url_host(&url).unwrap_or_default();
-            let friendly = if denied {
-                format!("图片域名 {host_name} 未获网络权限，请在 设置 › 插件 › 微信读书 中允许")
+            let lower = msg.to_ascii_lowercase();
+            let too_large =
+                lower.contains("limit") || lower.contains("too large") || lower.contains("16 m");
+            if too_large && let Some(fallback) = cos_fallback_url.as_deref() {
+                task.report(0, None, Some("原图超过 16 MB，尝试加载压缩版…"));
+                match host::fetch(&build_req(fallback)) {
+                    Ok(res) if (200..300).contains(&res.status) && !res.body.is_empty() => res,
+                    _ => {
+                        return Ok(json!({
+                            "type": "image-error",
+                            "url": raw_url,
+                            "message": "图片超过 16 MB 宿主上限，请点击「浏览器」查看原图",
+                        }));
+                    }
+                }
             } else {
-                format!("图片加载失败：{msg}")
-            };
-            return Ok(json!({
-                "type": "image-error",
-                "url": raw_url,
-                "message": friendly,
-                "needsPermission": denied,
-            }));
+                let denied = msg.contains("denied") || msg.contains("net:");
+                let host_name = url_host(&url).unwrap_or_default();
+                let friendly = if denied {
+                    format!("图片域名 {host_name} 未获网络权限，请在 设置 › 插件 › 微信读书 中允许")
+                } else if too_large {
+                    "图片超过 16 MB 宿主上限，请点击「浏览器」查看原图".into()
+                } else {
+                    format!("图片加载失败：{msg}")
+                };
+                return Ok(json!({
+                    "type": "image-error",
+                    "url": raw_url,
+                    "message": friendly,
+                    "needsPermission": denied,
+                }));
+            }
         }
     };
 
@@ -819,18 +851,63 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
         }));
     }
     if response.body.len() > MAX_IMAGE_BYTES {
-        return Ok(json!({
-            "type": "image-error",
-            "url": raw_url,
-            "message": "图片体积过大，请点击「浏览器」查看原图",
-        }));
+        if let Some(fallback) = cos_fallback_url.as_deref()
+            && let Ok(res) = host::fetch(&build_req(fallback))
+            && (200..300).contains(&res.status)
+            && !res.body.is_empty()
+            && res.body.len() <= MAX_IMAGE_BYTES
+        {
+            response = res;
+        } else {
+            return Ok(json!({
+                "type": "image-error",
+                "url": raw_url,
+                "message": "图片超过 16 MB 宿主上限，请点击「浏览器」查看原图",
+            }));
+        }
     }
     let mime = image_mime_type(&response.headers, &response.body);
-    let data_url = format!("data:{mime};base64,{}", base64_encode(&response.body));
+    if response.body.len() <= SINGLE_MSG_IMAGE_BYTES {
+        let data_url = format!("data:{mime};base64,{}", base64_encode(&response.body));
+        return Ok(json!({
+            "type": "image-data",
+            "url": raw_url,
+            "dataUrl": data_url,
+        }));
+    }
+
+    let chunks: Vec<&[u8]> = response.body.chunks(IMAGE_RAW_CHUNK_BYTES).collect();
+    let total = chunks.len();
+    for (index, chunk) in chunks.iter().enumerate() {
+        task.report(
+            (index + 1) as u32,
+            Some(total as u32),
+            Some("正在传输高清插图…"),
+        );
+        let payload = json!({
+            "type": "image-chunk",
+            "url": raw_url,
+            "mime": mime,
+            "index": index,
+            "total": total,
+            "chunk": base64_encode(chunk),
+        });
+        if index + 1 == total {
+            return Ok(payload);
+        }
+        if let Err(err) = host::post_view_message(VIEW, &payload.to_string()) {
+            return Ok(json!({
+                "type": "image-error",
+                "url": raw_url,
+                "message": format!("大图传输失败：{err}"),
+            }));
+        }
+    }
+
     Ok(json!({
-        "type": "image-data",
+        "type": "image-error",
         "url": raw_url,
-        "dataUrl": data_url,
+        "message": "图片为空",
     }))
 }
 
@@ -1923,5 +2000,88 @@ mod tests {
             json!({"type": "fetch-image", "url": "https://wfqqreader-1252317822.image.myqcloud.com/b.png"}),
         );
         assert_eq!(r2["type"], "image-data", "{r2}");
+    }
+
+    #[test]
+    fn fetch_image_chunks_large_images_over_single_message_limit() {
+        let host = MockHost::install().with_capabilities(&["storage", "net:res.weread.qq.com"]);
+        let mut big = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        big.resize(SINGLE_MSG_IMAGE_BYTES + 100, 0xAB);
+        let expected = big.clone();
+        host.on_fetch(move |_request| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: big.clone(),
+            })
+        });
+
+        let mut plugin = Weread;
+        plugin
+            .handle(
+                VIEW,
+                ViewEvent::Message(
+                    json!({"type": "fetch-image", "url": "https://res.weread.qq.com/img/big.png"})
+                        .to_string(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+
+        let chunks: Vec<Value> = host
+            .view_messages()
+            .into_iter()
+            .map(|(_, raw)| serde_json::from_str::<Value>(&raw).unwrap())
+            .filter(|v| v["type"] == "image-chunk")
+            .collect();
+        assert_eq!(chunks.len(), 3, "3 MiB + 100 B should split into 3 chunks");
+
+        let mut reassembled = Vec::with_capacity(expected.len());
+        for (i, msg) in chunks.iter().enumerate() {
+            assert_eq!(msg["index"], i);
+            assert_eq!(msg["total"], 3);
+            assert_eq!(msg["mime"], "image/png");
+            let b64 = msg["chunk"].as_str().unwrap();
+            if i + 1 < chunks.len() {
+                assert!(
+                    !b64.contains('='),
+                    "non-final chunk should have zero Base64 padding"
+                );
+            }
+            reassembled.extend(crate::crypto::base64_decode(b64).unwrap());
+        }
+        assert_eq!(reassembled, expected);
+    }
+
+    #[test]
+    fn fetch_image_falls_back_to_cos_resize_when_over_host_limit() {
+        let host = MockHost::install().with_capabilities(&[
+            "storage",
+            "net:wfqqreader-1252317822.image.myqcloud.com",
+        ]);
+        host.on_fetch(|request| {
+            if request.url.contains("imageMogr2") {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "image/jpeg".into())],
+                    body: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+                })
+            } else {
+                Err(Error::Failed("response body exceeds 16 MiB limit".into()))
+            }
+        });
+
+        let reply = message(
+            &mut Weread,
+            &host,
+            json!({"type": "fetch-image", "url": "https://wfqqreader-1252317822.image.myqcloud.com/huge.jpg"}),
+        );
+        assert_eq!(reply["type"], "image-data", "{reply}");
+        assert!(
+            reply["dataUrl"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,")
+        );
     }
 }

@@ -124,19 +124,55 @@ function el(tag, className, text) {
 
 /* ==================== Shared Image Proxy & Cache ==================== */
 
-const imageDataCache = new Map(); // url -> dataUrl
+const imageDataCache = new Map(); // url -> dataUrl or blobUrl
 const imageErrorCache = new Map(); // url -> message
+const imageChunks = new Map(); // url -> { mime, total, received, parts: string[] }
 const imageQueue = [];
 const imagePending = new Set();
 let imageActiveCount = 0;
 const MAX_CONCURRENT_IMAGES = 3;
 
+function base64ChunksToBlobUrl(chunks, mime) {
+  try {
+    const byteArrays = chunks.map((b64) => {
+      const bin = window.atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    });
+    const blob = new Blob(byteArrays, { type: mime || "image/jpeg" });
+    return URL.createObjectURL(blob);
+  } catch {
+    return `data:${mime || "image/jpeg"};base64,${chunks.join("")}`;
+  }
+}
+
+function clearImageMemoryCache() {
+  for (const val of imageDataCache.values()) {
+    if (typeof val === "string" && val.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(val);
+      } catch {}
+    }
+  }
+  imageDataCache.clear();
+  imageErrorCache.clear();
+  imageChunks.clear();
+}
+
 function enqueueImageFetch(url, force = false) {
   if (!url) return;
   if (!force && (imageDataCache.has(url) || imagePending.has(url))) return;
   if (force) {
+    const prev = imageDataCache.get(url);
+    if (typeof prev === "string" && prev.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(prev);
+      } catch {}
+    }
     imageDataCache.delete(url);
     imageErrorCache.delete(url);
+    imageChunks.delete(url);
   }
   imagePending.add(url);
   imageQueue.push(url);
@@ -1626,6 +1662,7 @@ function onMessage(raw) {
     case "image-data":
       imageActiveCount = Math.max(0, imageActiveCount - 1);
       imagePending.delete(message.url);
+      imageChunks.delete(message.url);
       if (message.url && message.dataUrl) {
         imageDataCache.set(message.url, message.dataUrl);
         imageErrorCache.delete(message.url);
@@ -1634,9 +1671,35 @@ function onMessage(raw) {
       drainImageQueue();
       break;
 
+    case "image-chunk": {
+      const url = message.url;
+      const total = Number(message.total) || 0;
+      const index = Number(message.index);
+      if (!url || total <= 0 || Number.isNaN(index) || index < 0 || index >= total) break;
+      let entry = imageChunks.get(url);
+      if (!entry || entry.total !== total) {
+        entry = { mime: message.mime || "image/jpeg", total, received: 0, parts: new Array(total) };
+        imageChunks.set(url, entry);
+      }
+      if (entry.parts[index] == null) entry.received += 1;
+      entry.parts[index] = message.chunk || "";
+      if (entry.received >= entry.total) {
+        imageChunks.delete(url);
+        imageActiveCount = Math.max(0, imageActiveCount - 1);
+        imagePending.delete(url);
+        const blobUrl = base64ChunksToBlobUrl(entry.parts, entry.mime);
+        imageDataCache.set(url, blobUrl);
+        imageErrorCache.delete(url);
+        refreshImagesForUrl(url);
+        drainImageQueue();
+      }
+      break;
+    }
+
     case "image-error":
       imageActiveCount = Math.max(0, imageActiveCount - 1);
       imagePending.delete(message.url);
+      imageChunks.delete(message.url);
       if (message.url) {
         imageErrorCache.set(message.url, message.message || "图片加载失败");
         refreshImagesForUrl(message.url);
@@ -1703,8 +1766,7 @@ function onMessage(raw) {
       break;
 
     case "cache-cleared":
-      imageDataCache.clear();
-      imageErrorCache.clear();
+      clearImageMemoryCache();
       state.categoryCache.clear();
       showBanner(`已清理本地缓存（共 ${message.count || 0} 项）`);
       break;

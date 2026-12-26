@@ -1,11 +1,11 @@
 id = "guqihao.weread"
 name = "微信读书"
-version = "0.3.0"
+version = "0.3.1"
 description = "在 OpenIDEA 侧边栏阅读微信读书：书架封面与云端分组、书城榜单搜书、章节正文与插图、行内注释、书友想法、云端进度双向同步与本地预缓存。"
 authors = ["guqihao-7"]
 homepage = "https://github.com/guqihao-7/openidea-weread"
 license = "MIT"
-change-notes = "0.3.0 — 移除多余伪装功能并精简顶栏；新增书架/书城封面、书城榜单与分类发现、云端阅读进度同步、下一章后台预缓存、本章书友想法、字数/阅读时长估算、实时阅读进度条与宋体/黑体切换。"
+change-notes = "0.3.1 — 支持最高 16 MB 高清章节插图分片传输与 Blob URL 重组（修复大图提示「图片体积过大」），超大腾讯云 COS 图床插图自动降采样回退，并延长大图下载任务超时预算。"
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.19"
