@@ -1,11 +1,11 @@
 id = "guqihao.weread"
 name = "微信读书"
-version = "0.3.2"
+version = "0.3.3"
 description = "在 OpenIDEA 侧边栏阅读微信读书：书架封面与云端分组、书城榜单搜书、章节正文与插图、行内注释、书友想法、云端进度双向同步与本地预缓存。"
 authors = ["guqihao-7"]
 homepage = "https://github.com/guqihao-7/openidea-weread"
 license = "MIT"
-change-notes = "0.3.2 — 显式声明 res.weread.qq.com / i.weread.qq.com 及腾讯图床重定向域名（qpic/qlogo/gtimg/qcloudimg/tencent-cloud），修复插图 302 重定向被拦截却误报原域名无权限的问题，并在插图失败卡片增加「浏览器看原图」快捷按钮。"
+change-notes = "0.3.3 — 新增 net:*.tencent-cloud.com 权限，支持 res.weread.qq.com 重定向至腾讯云 GFP 图床（如 *.sh.gfp.tencent-cloud.com）加载章节插图。"
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.19"
@@ -29,11 +29,12 @@ required = [
   "net:res.weread.qq.com",
   "net:*.weread.qq.com",
   "net:*.myqcloud.com",
+  "net:*.tencent-cloud.com",
+  "net:*.tencent-cloud.net",
   "net:*.qpic.cn",
   "net:*.qcloudimg.com",
   "net:*.gtimg.cn",
   "net:*.qlogo.cn",
-  "net:*.tencent-cloud.net",
 ]
 optional = [
   "net:ask",
@@ -46,11 +47,12 @@ storage = "在本机记住登录会话、阅读进度、章节缓存和阅读设
 "net:res.weread.qq.com" = "加载微信读书 EPUB/TXT 章节中的插图与资源文件。"
 "net:*.weread.qq.com" = "加载微信读书其它子域名的封面、静态资源与接口。"
 "net:*.myqcloud.com" = "加载微信读书托管在腾讯云对象存储（COS）上的封面、章节插图与关系图。"
+"net:*.tencent-cloud.com" = "加载 res.weread.qq.com 302 重定向到的腾讯云 GFP/CDN 插图节点（如 *.gfp.tencent-cloud.com）。"
+"net:*.tencent-cloud.net" = "加载腾讯云 CDN 加速节点重定向的章节插图。"
 "net:*.qpic.cn" = "加载书籍或公众号内容中来自腾讯图床（qpic.cn）的插图。"
-"net:*.qcloudimg.com" = "加载 res.weread.qq.com 302 重定向到的腾讯云图床插图。"
+"net:*.qcloudimg.com" = "加载腾讯云图床（qcloudimg.com）重定向的章节插图。"
 "net:*.gtimg.cn" = "加载腾讯静态图床（gtimg.cn）重定向的章节插图。"
 "net:*.qlogo.cn" = "加载腾讯图床（qlogo.cn）上的图片或头像资源。"
-"net:*.tencent-cloud.net" = "加载腾讯云 CDN 加速节点重定向的章节插图。"
 "net:ask" = "当极少数图书插图位于其它 HTTPS 域名时，由 IDE 询问是否允许加载。"
 
 [[contributes.views]]
