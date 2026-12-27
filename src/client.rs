@@ -156,6 +156,9 @@ pub struct Chapter {
     pub level: u32,
     #[serde(default)]
     pub idx: u32,
+    /// Article `reviewId` when the book is a WeChat Official Account (`MP_WXS_*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -636,13 +639,48 @@ pub fn report_progress_body(
     .to_string())
 }
 
+/// Returns true when `book_id` represents a WeChat Official Account (`MP_WXS_*`).
+pub fn is_mp_book(book_id: &str) -> bool {
+    book_id.starts_with("MP_WXS_")
+}
+
+pub fn mp_cover_url(book_id: &str) -> Result<String, String> {
+    if !valid_id(book_id) {
+        return Err("公众号编号无效".into());
+    }
+    Ok(format!(
+        "https://weread.qq.com/api/mp/cover?bookId={}",
+        encode_uri_component(book_id)
+    ))
+}
+
+pub fn mp_content_url(review_id: &str) -> Result<String, String> {
+    let trimmed = review_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x21 || b == 0x7f || b == b'#' || b == b'?')
+    {
+        return Err("公众号文章编号无效".into());
+    }
+    Ok(format!(
+        "https://weread.qq.com/web/mp/content?reviewId={}",
+        encode_uri_component(trimmed)
+    ))
+}
+
 /// Real WeChat Read web reader URL using the hashed book slug.
 pub fn reader_url(book_id: &str) -> Result<String, String> {
     if !valid_id(book_id) {
         return Err("书目编号无效".into());
     }
     let hash = calc_hash(book_id);
-    Ok(format!("https://weread.qq.com/web/reader/{hash}"))
+    if is_mp_book(book_id) {
+        Ok(format!("https://weread.qq.com/web/mp/reader/{hash}"))
+    } else {
+        Ok(format!("https://weread.qq.com/web/reader/{hash}"))
+    }
 }
 
 pub fn site_url() -> &'static str {
@@ -791,8 +829,26 @@ pub fn renewal_succeeded(status: u16, body: &str) -> bool {
     })
 }
 
+/// Detects WeChat Read risk-control / rate-limit codes (`-2041`, `-2014`) that
+/// must NOT be mistaken for an expired login session.
+pub fn risk_control_error(body: &str) -> Option<&'static str> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let code = value
+        .get("errcode")
+        .or_else(|| value.get("errCode"))
+        .and_then(Value::as_i64)?;
+    match code {
+        -2041 => Some("微信读书触发安全验证（-2041），请点击「浏览器」打开微信读书完成验证后再试"),
+        -2014 => Some("请求过于频繁（-2014），请稍候几分钟后再试"),
+        _ => None,
+    }
+}
+
 pub fn unauthorized(status: u16, body: &str) -> bool {
-    if status == 401 || status == 403 {
+    if risk_control_error(body).is_some() {
+        return false;
+    }
+    if status == 401 {
         return true;
     }
     if body.contains("用户不存在") || body.contains("LOGIN ERR") {
@@ -997,9 +1053,148 @@ pub fn parse_chapters(body: &str) -> Result<Vec<Chapter>, String> {
             title,
             level,
             idx,
+            review_id: None,
         });
     }
     Ok(chapters)
+}
+
+/// Parses WeChat Read Official Account (`MP_WXS_*`) article metadata from `/api/mp/cover`
+/// or `/mp/chapters` style envelopes into reader `Chapter` entries carrying `reviewId`.
+pub fn parse_mp_cover(body: &str) -> Result<Vec<Chapter>, String> {
+    if let Some(msg) = risk_control_error(body) {
+        return Err(msg.to_string());
+    }
+    let value: Value = serde_json::from_str(body).map_err(|_| "公众号文章信息不是 JSON".to_string())?;
+    let mut collected: Vec<(String, String)> = Vec::new();
+    collect_mp_entries(&value, &mut collected);
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut chapters = Vec::new();
+    for (rid, title) in collected {
+        if !seen.insert(rid.clone()) {
+            continue;
+        }
+        let uid = (chapters.len() + 1) as u32;
+        chapters.push(Chapter {
+            uid,
+            title: if title.is_empty() {
+                format!("公众号文章 #{uid}")
+            } else {
+                title
+            },
+            level: 1,
+            idx: uid,
+            review_id: Some(rid),
+        });
+    }
+    Ok(chapters)
+}
+
+fn collect_mp_entries(value: &Value, out: &mut Vec<(String, String)>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_mp_entries(item, out);
+            }
+        }
+        Value::Object(map) => {
+            let rid = map
+                .get("reviewId")
+                .or_else(|| map.get("review_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mp_info = map.get("mpInfo");
+            let title = mp_info
+                .and_then(|m| text_field(m, &["title", "name"]))
+                .or_else(|| text_field(value, &["title", "articleTitle", "abstract"]));
+            if let Some(rid) = rid {
+                out.push((rid, title.unwrap_or_default()));
+            }
+            for key in [
+                "data",
+                "reviews",
+                "articles",
+                "items",
+                "subReviews",
+                "review",
+                "article",
+                "cover",
+                "mpInfo",
+            ] {
+                if let Some(child) = map.get(key) {
+                    collect_mp_entries(child, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parses HTML returned by `GET /web/mp/content?reviewId=...`, preferring the
+/// `#js_content` / `.rich_media_content` container when present.
+pub fn parse_mp_article_html(body: &str) -> Result<ChapterText, String> {
+    if let Some(msg) = risk_control_error(body) {
+        return Err(msg.to_string());
+    }
+    let trimmed = body.trim();
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        if let Some(html) = val
+            .get("content")
+            .or_else(|| val.get("html"))
+            .or_else(|| val.get("data"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return parse_mp_article_html(html);
+        }
+        return Err("公众号正文接口未返回文章内容".into());
+    }
+
+    let focused = extract_div_by_marker(body, "id=\"js_content\"")
+        .or_else(|| extract_div_by_marker(body, "id='js_content'"))
+        .or_else(|| extract_div_by_marker(body, "rich_media_content"))
+        .unwrap_or(body);
+    parse_chapter_body(focused)
+}
+
+fn extract_div_by_marker<'a>(html: &'a str, marker: &str) -> Option<&'a str> {
+    let lower = html.to_ascii_lowercase();
+    let hit = lower.find(marker)?;
+    let tag_start = lower[..hit].rfind("<div")?;
+    let content_start = lower[hit..].find('>')? + hit + 1;
+    let mut depth: usize = 1;
+    let mut pos = content_start;
+    let bytes = lower.as_bytes();
+    while pos < bytes.len() {
+        let Some(rel) = lower[pos..].find('<') else {
+            break;
+        };
+        let i = pos + rel;
+        let rest = &lower[i..];
+        if rest.starts_with("<div")
+            && rest
+                .as_bytes()
+                .get(4)
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            depth += 1;
+            pos = i + 4;
+        } else if rest.starts_with("</div") {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(&html[tag_start..i]);
+            }
+            pos = i + 5;
+        } else {
+            pos = i + 1;
+        }
+    }
+    Some(&html[tag_start..])
 }
 
 pub fn parse_book_info(body: &str) -> BookInfo {
@@ -2407,6 +2602,7 @@ mod tests {
             title: "第三章".into(),
             level: 1,
             idx: 3,
+            review_id: None,
         }];
         let bm = r#"{"updated":[{"chapterUid":3,"markText":"划线句子","range":"100-120","createTime":10}]}"#;
         let rv = r#"{"reviews":[{"review":{"type":1,"chapterUid":3,"abstract":"原句","content":"我的想法","range":"200-220","createTime":20}}]}"#;
@@ -2450,5 +2646,35 @@ mod tests {
         let report = report_progress_body("822995", 4, 2, 1_735_000_000, 42).unwrap();
         assert!(report.contains("\"appId\":\"wereader.openidea\""));
         assert!(report.contains("\"s\":\""));
+    }
+
+    #[test]
+    fn mp_official_account_urls_parsers_and_auth_guards() {
+        assert!(is_mp_book("MP_WXS_3593312790"));
+        assert!(!is_mp_book("43208843"));
+        assert!(
+            reader_url("MP_WXS_3593312790")
+                .unwrap()
+                .starts_with("https://weread.qq.com/web/mp/reader/")
+        );
+
+        // Bare 403 or -2041 risk control must NOT be treated as expired login.
+        assert!(!unauthorized(403, r#"{"errCode":-1,"errMsg":"forbidden"}"#));
+        assert!(!unauthorized(499, r#"{"errcode":-2041,"errmsg":"need verify"}"#));
+        assert!(risk_control_error(r#"{"errcode":-2041}"#).is_some());
+        assert!(unauthorized(401, "{}"));
+        assert!(unauthorized(403, r#"{"errCode":-2012}"#));
+
+        let cover = r#"{"data":[{"reviewId":"MP_WXS_1_abc","mpInfo":{"title":"第一篇推送"}}]}"#;
+        let chapters = parse_mp_cover(cover).unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].title, "第一篇推送");
+        assert_eq!(chapters[0].review_id.as_deref(), Some("MP_WXS_1_abc"));
+
+        let article_html = r#"<html><body><div class="nav">导航</div><div id="js_content"><p>公众号正文第一段。</p><img data-src="https://mmbiz.qpic.cn/img/1.png" alt="配图"/></div><div class="footer">页脚</div></body></html>"#;
+        let parsed = parse_mp_article_html(article_html).unwrap();
+        assert_eq!(parsed.paragraphs[0], "公众号正文第一段。");
+        assert!(!parsed.paragraphs.iter().any(|p| p.contains("导航") || p.contains("页脚")));
+        assert!(parsed.blocks.iter().any(|b| b.kind == "image" && b.src.as_deref() == Some("https://mmbiz.qpic.cn/img/1.png")));
     }
 }

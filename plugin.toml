@@ -1,11 +1,11 @@
 id = "guqihao.weread"
 name = "微信读书"
-version = "0.3.3"
+version = "0.3.4"
 description = "在 OpenIDEA 侧边栏阅读微信读书：书架封面与云端分组、书城榜单搜书、章节正文与插图、行内注释、书友想法、云端进度双向同步与本地预缓存。"
 authors = ["guqihao-7"]
 homepage = "https://github.com/guqihao-7/openidea-weread"
 license = "MIT"
-change-notes = "0.3.3 — 新增 net:*.tencent-cloud.com 权限，支持 res.weread.qq.com 重定向至腾讯云 GFP 图床（如 *.sh.gfp.tencent-cloud.com）加载章节插图。"
+change-notes = "0.3.4 — 修复打开公众号（MP_WXS_*）文章触发误登出要求重新登录的问题；所有单书/章节接口错误清会话前先向 /web/user 二次确认，区分 HTTP 403 / -2041 风控与真实登录失效，并接入公众号文章读取与 /web/mp/reader 浏览器跳转。"
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.19"

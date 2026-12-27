@@ -549,6 +549,7 @@ function buildBookBuckets(books) {
 }
 
 function renderBookCard(book) {
+  const isMp = typeof book.id === "string" && book.id.startsWith("MP_WXS_");
   const card = el("div", "book-card clickable");
 
   const cover = el("div", "book-cover");
@@ -559,26 +560,32 @@ function renderBookCard(book) {
   const info = el("div", "book-info");
   const head = el("div", "book-head");
   const title = el("div", "book-title", book.title);
-  const notesBtn = el("button", null, "笔记");
-  notesBtn.title = "查看本书划线与想法";
-  notesBtn.addEventListener("click", (event) => {
-    event.stopPropagation();
-    openBookNotesDirectly(book);
-  });
-  head.append(title, notesBtn);
+  head.append(title);
+  if (!isMp) {
+    const notesBtn = el("button", null, "笔记");
+    notesBtn.title = "查看本书划线与想法";
+    notesBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openBookNotesDirectly(book);
+    });
+    head.append(notesBtn);
+  }
 
   const meta = el("div", "book-meta");
+  if (isMp) meta.append(el("span", "badge", "公众号"));
   if (book.author) meta.append(el("span", null, book.author));
-  if (book.finished || (book.progress != null && book.progress >= 100)) {
-    meta.append(el("span", "badge accent", "已读完"));
-  } else if (book.progress != null && book.progress > 0) {
-    meta.append(el("span", "badge", `进度 ${book.progress}%`));
-  } else {
-    meta.append(el("span", null, "未开始"));
+  if (!isMp) {
+    if (book.finished || (book.progress != null && book.progress >= 100)) {
+      meta.append(el("span", "badge accent", "已读完"));
+    } else if (book.progress != null && book.progress > 0) {
+      meta.append(el("span", "badge", `进度 ${book.progress}%`));
+    } else {
+      meta.append(el("span", null, "未开始"));
+    }
   }
 
   info.append(head, meta);
-  if (book.progress != null && book.progress > 0) {
+  if (!isMp && book.progress != null && book.progress > 0) {
     const track = el("div", "progress-track");
     const fill = el("div", "progress-fill");
     fill.style.width = `${Math.min(100, book.progress)}%`;
@@ -987,6 +994,7 @@ function loadChapter(uid, force = false) {
       bookId: state.bookId,
       chapterUid: uid,
       chapterIdx: ch.idx || (idx >= 0 ? idx + 1 : 0),
+      reviewId: ch.reviewId || "",
       bookTitle: state.bookTitle,
       author: state.author,
       title: ch.title,
@@ -1790,6 +1798,25 @@ function onMessage(raw) {
         renderLogin();
       } else if (state.activeTab === "store") {
         renderStore();
+      } else if (state.activeTab === "reader" && !state.chapterData) {
+        const card = el("div", "empty-card");
+        card.append(
+          el("strong", null, state.bookTitle || "无法打开"),
+          el("p", "muted", message.message || "当前内容暂无法在侧边栏加载，请在浏览器中打开查看。")
+        );
+        const actions = el("div", "row-actions");
+        if (state.bookId) {
+          const openBtn = el("button", "primary", "在浏览器中打开");
+          openBtn.addEventListener("click", () => {
+            post({ type: "open-external", bookId: state.bookId });
+          });
+          actions.append(openBtn);
+        }
+        const backBtn = el("button", null, "返回书架");
+        backBtn.addEventListener("click", () => switchTab("shelf"));
+        actions.append(backBtn);
+        card.append(actions);
+        main.replaceChildren(card);
       } else if (state.loginMode === "cookie" && !state.loggedIn) {
         renderLogin();
       }

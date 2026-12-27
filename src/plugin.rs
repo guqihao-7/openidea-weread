@@ -20,13 +20,15 @@ use crate::client::{
     absorb_cookies, anonymous_headers, auth_headers, book_info_url, book_progress_url,
     bookmark_list_urls, category_page_url, chapter_list_body, chapter_list_urls, chapter_markdown,
     chapter_shard_body, chapter_shard_url, chapter_thoughts_url, confirm_url, extract_cookies,
-    image_mime_type, is_renewal_dead, is_weread_cookie_host, legacy_chapter_urls, login_info_url,
-    login_uid_url, normalize_image_url, notes_markdown, parse_book_info, parse_book_progress,
-    parse_category_books, parse_chapter_body, parse_chapter_thoughts, parse_chapters,
-    parse_login_info, parse_login_uid, parse_notes, parse_plain_chapter, parse_search_results,
+    image_mime_type, is_mp_book, is_renewal_dead, is_weread_cookie_host, legacy_chapter_urls,
+    login_info_url, login_uid_url, mp_content_url, mp_cover_url, normalize_image_url,
+    notes_markdown, parse_book_info, parse_book_progress, parse_category_books, parse_chapter_body,
+    parse_chapter_thoughts, parse_chapters, parse_login_info, parse_login_uid,
+    parse_mp_article_html, parse_mp_cover, parse_notes, parse_plain_chapter, parse_search_results,
     parse_shelf, parse_user_name, reader_url, renewal_body, renewal_succeeded, renewal_url,
-    report_progress_body, report_progress_url, review_list_urls, search_books_url, shelf_add_body,
-    shelf_add_url, shelf_urls, site_url, unauthorized, url_host, user_info_urls, valid_id,
+    report_progress_body, report_progress_url, review_list_urls, risk_control_error,
+    search_books_url, shelf_add_body, shelf_add_url, shelf_urls, site_url, unauthorized, url_host,
+    user_info_urls, valid_id,
 };
 use crate::crypto::{base64_encode, decode_shard, verify_shard};
 use crate::qr;
@@ -479,11 +481,20 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
         return Err("书目编号无效".into());
     }
     let mut session = require_session()?;
+    let is_mp = is_mp_book(book_id);
     let cached_toc = load_cached_toc(book_id);
+
+    let fetch_toc = |session: &mut Session| {
+        if is_mp {
+            fetch_mp_chapters(session, book_id)
+        } else {
+            fetch_chapters_online(session, book_id)
+        }
+    };
 
     let (chapters, from_cache) = if !force && let Some(list) = cached_toc.clone() {
         // Still try refreshing from network, falling back to cache on transient error.
-        match fetch_chapters_online(&mut session, book_id) {
+        match fetch_toc(&mut session) {
             Ok(fresh) if !fresh.is_empty() => {
                 save_cached_toc(book_id, &fresh);
                 (fresh, false)
@@ -493,7 +504,7 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
             Err(_) => (list, true),
         }
     } else {
-        match fetch_chapters_online(&mut session, book_id) {
+        match fetch_toc(&mut session) {
             Ok(fresh) if !fresh.is_empty() => {
                 save_cached_toc(book_id, &fresh);
                 (fresh, false)
@@ -502,7 +513,11 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
                 if let Some(list) = cached_toc {
                     (list, true)
                 } else {
-                    return Err("这本书没有可读的章节目录".into());
+                    return Err(if is_mp {
+                        "该公众号暂未获取到可读文章，请点击「浏览器」打开查看".into()
+                    } else {
+                        "这本书没有可读的章节目录".into()
+                    });
                 }
             }
             Err(err) => {
@@ -517,16 +532,20 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
         }
     };
 
-    // Best-effort cloud progress check so users resume across phone & IDE.
-    let cloud_uid = fetch_cloud_progress(&mut session, book_id)
-        .and_then(|p| p.chapter_uid)
-        .or_else(|| {
-            host::storage::get(&format!("{CLOUD_PREFIX}{book_id}"))
-                .ok()
-                .flatten()
-                .and_then(|s| s.parse::<u32>().ok())
-        })
-        .filter(|uid| chapters.iter().any(|ch| ch.uid == *uid));
+    // Best-effort cloud progress check for normal books so users resume across phone & IDE.
+    let cloud_uid = if is_mp {
+        None
+    } else {
+        fetch_cloud_progress(&mut session, book_id)
+            .and_then(|p| p.chapter_uid)
+            .or_else(|| {
+                host::storage::get(&format!("{CLOUD_PREFIX}{book_id}"))
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.parse::<u32>().ok())
+            })
+            .filter(|uid| chapters.iter().any(|ch| ch.uid == *uid))
+    };
 
     let local_uid = host::storage::get(&format!("{PROGRESS_PREFIX}{book_id}"))
         .ok()
@@ -543,12 +562,48 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
     Ok(json!({
         "type": "book",
         "bookId": book_id,
+        "isMp": is_mp,
         "chapters": chapters,
         "resumeUid": resume,
         "cloudChapterUid": cloud_uid,
         "scrollRatio": scroll_ratio,
         "fromCache": from_cache,
     }))
+}
+
+fn fetch_mp_chapters(session: &mut Session, book_id: &str) -> Result<Vec<Chapter>, String> {
+    let url = mp_cover_url(book_id)?;
+    let referer = reader_url(book_id).ok();
+    let mut renewed = false;
+    loop {
+        let (status, text, headers) =
+            fetch_raw_with_referer(&url, Some(session), None, referer.as_deref(), READ_TIMEOUT_MS)?;
+        absorb_cookies(session, &headers);
+        save_session(session)?;
+        if let Some(msg) = risk_control_error(&text) {
+            return Err(msg.into());
+        }
+        if unauthorized(status, &text) {
+            if !renewed && try_renew_session(session) {
+                renewed = true;
+                continue;
+            }
+            if confirm_session_expired(session) {
+                return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            }
+            return Err("公众号接口拒绝访问，请点击「浏览器」打开公众号阅读".into());
+        }
+        if status >= 400 {
+            return Err(format!(
+                "公众号文章暂无法拉取（HTTP {status}），请点击「浏览器」打开查看"
+            ));
+        }
+        let chapters = parse_mp_cover(&text)?;
+        if chapters.is_empty() {
+            return Err("该公众号暂未获取到最新文章，请点击「浏览器」打开查看".into());
+        }
+        return Ok(chapters);
+    }
 }
 
 fn fetch_chapters_online(session: &mut Session, book_id: &str) -> Result<Vec<Chapter>, String> {
@@ -562,6 +617,9 @@ fn fetch_chapters_online(session: &mut Session, book_id: &str) -> Result<Vec<Cha
                 post_raw(url, body_text.as_bytes(), session, READ_TIMEOUT_MS)?;
             absorb_cookies(session, &headers);
             save_session(session)?;
+            if let Some(msg) = risk_control_error(&text) {
+                return Err(msg.into());
+            }
             if unauthorized(status, &text) {
                 saw_unauth = true;
                 continue;
@@ -585,8 +643,10 @@ fn fetch_chapters_online(session: &mut Session, book_id: &str) -> Result<Vec<Cha
                 renewed = true;
                 continue;
             }
-            clear_session().ok();
-            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            if confirm_session_expired(session) {
+                return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            }
+            return Err(last_error);
         }
         return Err(last_error);
     }
@@ -618,8 +678,22 @@ fn chapter(request: &Value) -> Result<Value, String> {
         .get("force")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let review_id = request
+        .get("reviewId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            load_cached_toc(book_id)
+                .and_then(|toc| toc.into_iter().find(|c| c.uid == uid).and_then(|c| c.review_id))
+        });
+
     let mut session = require_session()?;
-    let (text, from_cache) = read_chapter_with(&mut session, book_id, uid, force)?;
+    let (text, from_cache) = if is_mp_book(book_id) {
+        read_mp_article_with(&mut session, book_id, uid, review_id.as_deref(), force)?
+    } else {
+        read_chapter_with(&mut session, book_id, uid, force)?
+    };
     remember_progress(book_id, uid)?;
 
     // Always update READING_KEY so `read-here` and `export-notes` commands work immediately.
@@ -661,8 +735,8 @@ fn chapter(request: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| format!("第 {uid} 章"));
     save_reading_cursor(book_id, uid, &book_title, &author, &title);
 
-    // Best-effort cloud reading progress sync so phone & IDE stay in sync.
-    if load_prefs().sync_progress {
+    // Best-effort cloud reading progress sync for normal books so phone & IDE stay in sync.
+    if !is_mp_book(book_id) && load_prefs().sync_progress {
         let chapter_idx = request
             .get("chapterIdx")
             .and_then(Value::as_u64)
@@ -680,6 +754,7 @@ fn chapter(request: &Value) -> Result<Value, String> {
         "type": "chapter",
         "bookId": book_id,
         "chapterUid": uid,
+        "isMp": is_mp_book(book_id),
         "paragraphs": text.paragraphs,
         "blocks": text.blocks,
         "encrypted": text.encrypted,
@@ -696,7 +771,7 @@ fn prefetch_chapter(request: &Value) -> Result<Value, String> {
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);
-    if !valid_id(book_id) || uid == 0 {
+    if !valid_id(book_id) || uid == 0 || is_mp_book(book_id) {
         return Ok(json!({"type": "prefetched", "ok": false}));
     }
     if load_cached_chapter(book_id, uid).is_some() {
@@ -732,6 +807,14 @@ fn chapter_thoughts(request: &Value) -> Result<Value, String> {
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);
+    if is_mp_book(book_id) {
+        return Ok(json!({
+            "type": "chapter-thoughts",
+            "bookId": book_id,
+            "chapterUid": uid,
+            "thoughts": [],
+        }));
+    }
     let url = chapter_thoughts_url(book_id, uid)?;
     let mut session = require_session()?;
     let body = fetch_first_ok_get(&mut session, &[url])?;
@@ -994,7 +1077,13 @@ fn open_editor(
     author: &str,
     title: &str,
 ) -> Result<(), String> {
-    let (text, _from_cache) = read_chapter_with(session, book_id, uid, false)?;
+    let (text, _from_cache) = if is_mp_book(book_id) {
+        let rid = load_cached_toc(book_id)
+            .and_then(|toc| toc.into_iter().find(|c| c.uid == uid).and_then(|c| c.review_id));
+        read_mp_article_with(session, book_id, uid, rid.as_deref(), false)?
+    } else {
+        read_chapter_with(session, book_id, uid, false)?
+    };
     if text.encrypted || text.paragraphs.is_empty() {
         return Err("这一章是加密或付费试读排版，请用浏览器打开微信读书阅读".into());
     }
@@ -1018,6 +1107,13 @@ fn notes(book_id: &str) -> Result<Value, String> {
     if !valid_id(book_id) {
         return Err("书目编号无效".into());
     }
+    if is_mp_book(book_id) {
+        return Ok(json!({
+            "type": "notes",
+            "bookId": book_id,
+            "notes": [],
+        }));
+    }
     let mut session = require_session()?;
     let list = fetch_book_notes(&mut session, book_id)?;
     Ok(json!({
@@ -1036,6 +1132,9 @@ fn export_notes(request: &Value) -> Result<Value, String> {
     let author = request.get("author").and_then(Value::as_str).unwrap_or("");
     if !valid_id(book_id) {
         return Err("书目编号无效".into());
+    }
+    if is_mp_book(book_id) {
+        return Err("公众号订阅不支持导出电子书划线笔记".into());
     }
     let mut session = require_session()?;
     open_notes_editor(&mut session, book_id, book_title, author)?;
@@ -1088,6 +1187,9 @@ fn fetch_first_ok_get(session: &mut Session, urls: &[String]) -> Result<Option<S
             };
             absorb_cookies(session, &headers);
             let _ = save_session(session);
+            if let Some(msg) = risk_control_error(&body) {
+                return Err(msg.into());
+            }
             if unauthorized(status, &body) {
                 saw_unauth = true;
                 continue;
@@ -1101,8 +1203,10 @@ fn fetch_first_ok_get(session: &mut Session, urls: &[String]) -> Result<Option<S
                 renewed = true;
                 continue;
             }
-            clear_session().ok();
-            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            if confirm_session_expired(session) {
+                return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            }
+            return Ok(None);
         }
         return Ok(None);
     }
@@ -1135,13 +1239,18 @@ fn add_shelf(book_id: &str) -> Result<Value, String> {
             post_raw(shelf_add_url(), body_text.as_bytes(), &session, READ_TIMEOUT_MS)?;
         absorb_cookies(&mut session, &headers);
         save_session(&session)?;
+        if let Some(msg) = risk_control_error(&text) {
+            return Err(msg.into());
+        }
         if unauthorized(status, &text) {
             if !renewed && try_renew_session(&mut session) {
                 renewed = true;
                 continue;
             }
-            clear_session().ok();
-            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            if confirm_session_expired(&mut session) {
+                return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            }
+            return Err("加入书架被拒绝，请在浏览器中操作".into());
         }
         if status >= 400 {
             return Err(format!("加入书架失败（HTTP {status}）"));
@@ -1160,6 +1269,61 @@ fn add_shelf(book_id: &str) -> Result<Value, String> {
             return Err(msg.to_string());
         }
         return Ok(json!({"type": "added-shelf", "bookId": book_id}));
+    }
+}
+
+fn read_mp_article_with(
+    session: &mut Session,
+    book_id: &str,
+    uid: u32,
+    review_id: Option<&str>,
+    force: bool,
+) -> Result<(ChapterText, bool), String> {
+    if !valid_id(book_id) || uid == 0 {
+        return Err("公众号文章编号无效".into());
+    }
+    if !force && let Some(cached) = load_cached_chapter(book_id, uid) {
+        return Ok((cached, true));
+    }
+    let Some(rid) = review_id.filter(|s| !s.trim().is_empty()) else {
+        return Err("未找到该公众号文章的编号，请点击「浏览器」打开查看".into());
+    };
+
+    let task = host::begin_task("微信读书: 加载公众号文章", false);
+    task.report(0, Some(2), Some("正在拉取公众号正文…"));
+    let url = mp_content_url(rid)?;
+    let referer = reader_url(book_id).ok();
+    let mut renewed = false;
+    loop {
+        let (status, body, headers) =
+            fetch_raw_with_referer(&url, Some(session), None, referer.as_deref(), READ_TIMEOUT_MS)?;
+        absorb_cookies(session, &headers);
+        save_session(session)?;
+        if let Some(msg) = risk_control_error(&body) {
+            return Err(msg.into());
+        }
+        if unauthorized(status, &body) {
+            if !renewed && try_renew_session(session) {
+                renewed = true;
+                continue;
+            }
+            if confirm_session_expired(session) {
+                return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            }
+            return Err("该公众号文章暂无法通过网页接口读取，请点击「浏览器」打开查看".into());
+        }
+        if status >= 400 {
+            return Err(format!(
+                "公众号文章加载失败（HTTP {status}），请点击「浏览器」打开查看"
+            ));
+        }
+        task.report(1, Some(2), Some("正在解析文章排版…"));
+        let parsed = parse_mp_article_html(&body)?;
+        if !parsed.paragraphs.is_empty() || !parsed.blocks.is_empty() {
+            save_cached_chapter(book_id, uid, &parsed);
+            return Ok((parsed, false));
+        }
+        return Err("该公众号文章正文为空或需要验证，请点击「浏览器」打开查看".into());
     }
 }
 
@@ -1188,8 +1352,10 @@ fn read_chapter_with(
                     renewed = true;
                     continue;
                 }
-                clear_session().ok();
-                return Err("登录已失效，请重新扫码或导入 Cookie".into());
+                if confirm_session_expired(session) {
+                    return Err("登录已失效，请重新扫码或导入 Cookie".into());
+                }
+                None
             }
             Err(FormatError::Unknown) => None,
         };
@@ -1216,9 +1382,8 @@ fn read_chapter_with(
             return Ok((result, false));
         }
 
-        // If we had a known format and shards failed even after renewal, check if session died.
-        if !matches!(verify_or_renew_session(session), Ok(true)) {
-            clear_session().ok();
+        // If we had a known format and shards failed even after renewal, check if session actually died.
+        if confirm_session_expired(session) {
             return Err("登录已失效，请重新扫码或导入 Cookie".into());
         }
 
@@ -1337,9 +1502,11 @@ fn fetch_legacy_chapter(
         };
         absorb_cookies(session, &headers);
         save_session(session)?;
+        if let Some(msg) = risk_control_error(&body) {
+            return Err(msg.into());
+        }
         if unauthorized(status, &body) {
-            clear_session().ok();
-            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+            continue;
         }
         if status >= 400 {
             continue;
@@ -1403,6 +1570,19 @@ fn save_prefs_value(prefs: &Prefs) -> Result<(), String> {
         &serde_json::to_string(prefs).map_err(|err| err.to_string())?,
     )
     .map_err(|err| err.to_string())
+}
+
+/// Only clears the stored session when `/web/user` confirms the login session is
+/// genuinely expired (even after attempting `wr_rt` renewal). Resource-specific
+/// 401/403 responses (e.g. `MP_WXS_*` official accounts) or transient network
+/// errors never wipe a valid login.
+fn confirm_session_expired(session: &mut Session) -> bool {
+    if matches!(verify_or_renew_session(session), Ok(false)) {
+        clear_session().ok();
+        true
+    } else {
+        false
+    }
 }
 
 fn verify_or_renew_session(session: &mut Session) -> Result<bool, String> {
@@ -1604,13 +1784,29 @@ fn fetch_raw(
     extra_cookie: Option<&str>,
     timeout_ms: u32,
 ) -> Result<RawResponse, String> {
+    fetch_raw_with_referer(url, session, extra_cookie, None, timeout_ms)
+}
+
+fn fetch_raw_with_referer(
+    url: &str,
+    session: Option<&Session>,
+    extra_cookie: Option<&str>,
+    referer: Option<&str>,
+    timeout_ms: u32,
+) -> Result<RawResponse, String> {
     let headers = match session {
         Some(session) => auth_headers(session),
         None => anonymous_headers(),
     };
     let mut request = HttpRequest::get(url);
     for (name, value) in headers {
+        if referer.is_some() && name.eq_ignore_ascii_case("referer") {
+            continue;
+        }
         request = request.header(&name, &value);
+    }
+    if let Some(r) = referer {
+        request = request.header("Referer", r);
     }
     if session.is_none()
         && let Some(cookie) = extra_cookie
@@ -2131,5 +2327,119 @@ mod tests {
         );
         assert_eq!(reply2["deniedCapability"], "net.http:res.weread.qq.com");
         assert!(reply2["message"].as_str().unwrap().contains("HTTP"));
+    }
+
+    #[test]
+    fn mp_official_account_reads_article_without_logging_out() {
+        let host = installed();
+        host::storage::set(
+            SESSION_KEY,
+            &json!({"vid":"7","skey":"secret-skey","name":"读者","cookies":{"wr_rt":"rt1"}})
+                .to_string(),
+        )
+        .unwrap();
+        host.on_fetch(|request| {
+            let body = if request.url.contains("/api/mp/cover") {
+                assert!(
+                    request.headers.iter().any(|(k, v)| k == "Referer" && v.contains("/web/mp/reader/")),
+                    "MP requests should send /web/mp/reader/ referer"
+                );
+                r#"{"reviewId":"MP_WXS_3593312790_99","title":"今日深度文章"}"#
+            } else if request.url.contains("/web/mp/content") {
+                r#"<html><body><div id="js_content"><p>欢迎阅读公众号文章。</p></div></body></html>"#
+            } else {
+                panic!("unexpected endpoint for MP book: {}", request.url);
+            };
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: body.as_bytes().to_vec(),
+            })
+        });
+
+        let mut plugin = Weread;
+        let book_reply = message(
+            &mut plugin,
+            &host,
+            json!({"type": "book", "bookId": "MP_WXS_3593312790"}),
+        );
+        assert_eq!(book_reply["type"], "book", "{book_reply}");
+        assert_eq!(book_reply["isMp"], true);
+        assert_eq!(book_reply["chapters"][0]["title"], "今日深度文章");
+        assert_eq!(
+            book_reply["chapters"][0]["reviewId"],
+            "MP_WXS_3593312790_99"
+        );
+
+        let chapter_reply = message(
+            &mut plugin,
+            &host,
+            json!({"type": "chapter", "bookId": "MP_WXS_3593312790", "chapterUid": 1}),
+        );
+        assert_eq!(chapter_reply["type"], "chapter", "{chapter_reply}");
+        assert_eq!(chapter_reply["paragraphs"][0], "欢迎阅读公众号文章。");
+        assert!(host::storage::get(SESSION_KEY).unwrap().is_some());
+    }
+
+    #[test]
+    fn mp_or_book_403_and_2041_never_wipe_valid_session() {
+        let host = installed();
+        host::storage::set(
+            SESSION_KEY,
+            &json!({"vid":"7","skey":"secret-skey","name":"读者"}).to_string(),
+        )
+        .unwrap();
+        host.on_fetch(|request| {
+            if request.url.contains("/web/user") {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: r#"{"name":"读者"}"#.as_bytes().to_vec(),
+                });
+            }
+            if request.url.contains("/api/mp/cover") {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 499,
+                    headers: vec![],
+                    body: r#"{"errcode":-2041,"errmsg":"need verify"}"#.as_bytes().to_vec(),
+                });
+            }
+            // Simulate a normal book whose chapterInfos endpoint returns 401/403 even though the user is logged in.
+            Ok(openidea_plugin::HttpResponse {
+                status: 401,
+                headers: vec![],
+                body: r#"{"errCode":-2012}"#.as_bytes().to_vec(),
+            })
+        });
+
+        let mut plugin = Weread;
+        let mp_err = message(
+            &mut plugin,
+            &host,
+            json!({"type": "book", "bookId": "MP_WXS_3593312790"}),
+        );
+        assert_eq!(mp_err["type"], "error", "{mp_err}");
+        let msg = mp_err["message"].as_str().unwrap();
+        assert!(msg.contains("-2041"), "{msg}");
+        assert!(!msg.contains("登录已失效"), "{msg}");
+        assert!(
+            host::storage::get(SESSION_KEY).unwrap().is_some(),
+            "session must remain intact after -2041"
+        );
+
+        let book_err = message(
+            &mut plugin,
+            &host,
+            json!({"type": "book", "bookId": "123456"}),
+        );
+        assert_eq!(book_err["type"], "error", "{book_err}");
+        assert!(
+            !book_err["message"].as_str().unwrap().contains("登录已失效"),
+            "valid /web/user session must not be wiped by a single book 401"
+        );
+        assert!(
+            host::storage::get(SESSION_KEY).unwrap().is_some(),
+            "session must remain intact when /web/user still succeeds"
+        );
     }
 }
