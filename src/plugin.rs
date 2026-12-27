@@ -224,7 +224,10 @@ fn dispatch(text: &str) -> Result<Value, String> {
         ),
         "chapter" => chapter(&request),
         "prefetch-chapter" => prefetch_chapter(&request),
-        "fetch-image" => fetch_image(request.get("url").and_then(Value::as_str).unwrap_or("")),
+        "fetch-image" => fetch_image(
+            request.get("url").and_then(Value::as_str).unwrap_or(""),
+            request.get("kind").and_then(Value::as_str) == Some("chapter"),
+        ),
         "save-scroll" => save_scroll(&request),
         "notes" => notes(request.get("bookId").and_then(Value::as_str).unwrap_or("")),
         "chapter-thoughts" => chapter_thoughts(&request),
@@ -858,7 +861,7 @@ fn category_books(category_id: &str) -> Result<Value, String> {
     }))
 }
 
-fn fetch_image(raw_url: &str) -> Result<Value, String> {
+fn fetch_image(raw_url: &str, is_chapter: bool) -> Result<Value, String> {
     let Some(url) = normalize_image_url(raw_url) else {
         return Ok(json!({
             "type": "image-error",
@@ -866,10 +869,8 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
             "message": "图片地址无效",
         }));
     };
-    let task = host::begin_task("微信读书: 加载插图", false);
-    task.report(0, None, Some("正在下载插图…"));
 
-    let build_req = |target: &str| {
+    let build_req = |target: &str, timeout_ms: u32| {
         let mut request = HttpRequest::get(target)
             .header("User-Agent", USER_AGENT)
             .header("Referer", "https://weread.qq.com/")
@@ -879,7 +880,7 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
         {
             request = request.header("Cookie", &session.cookie_header());
         }
-        request.timeout_ms = Some(IMAGE_TIMEOUT_MS);
+        request.timeout_ms = Some(timeout_ms);
         request
     };
 
@@ -887,7 +888,22 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
         && url_host(&url).is_some_and(|h| h.ends_with(".myqcloud.com")))
     .then(|| format!("{url}?imageMogr2/thumbnail/2400x2400>/quality/85"));
 
-    let mut response = match host::fetch(&build_req(&url)) {
+    let mut slow_task: Option<host::Task> = None;
+    let first_attempt = host::fetch(&build_req(&url, 4_000));
+    let fetched = match first_attempt {
+        Ok(res) => Ok(res),
+        Err(err) if is_chapter && is_timeout(&err.to_string()) => {
+            // Only open an IDE background task when a genuinely large/slow chapter
+            // illustration exceeds the silent 4s budget.
+            let task = host::begin_task("微信读书: 加载高清插图", false);
+            task.report(0, None, Some("高清插图较大，正在下载…"));
+            slow_task = Some(task);
+            host::fetch(&build_req(&url, IMAGE_TIMEOUT_MS))
+        }
+        Err(err) => Err(err),
+    };
+
+    let mut response = match fetched {
         Ok(res) => res,
         Err(Error::Denied(cap)) => {
             let host_name = url_host(&url).unwrap_or_default();
@@ -922,8 +938,10 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
             let too_large =
                 lower.contains("limit") || lower.contains("too large") || lower.contains("16 m");
             if too_large && let Some(fallback) = cos_fallback_url.as_deref() {
-                task.report(0, None, Some("原图超过 16 MB，尝试加载压缩版…"));
-                match host::fetch(&build_req(fallback)) {
+                if let Some(task) = slow_task.as_ref() {
+                    task.report(0, None, Some("原图超过 16 MB，尝试加载压缩版…"));
+                }
+                match host::fetch(&build_req(fallback, IMAGE_TIMEOUT_MS)) {
                     Ok(res) if (200..300).contains(&res.status) && !res.body.is_empty() => res,
                     _ => {
                         return Ok(json!({
@@ -957,7 +975,7 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
     }
     if response.body.len() > MAX_IMAGE_BYTES {
         if let Some(fallback) = cos_fallback_url.as_deref()
-            && let Ok(res) = host::fetch(&build_req(fallback))
+            && let Ok(res) = host::fetch(&build_req(fallback, IMAGE_TIMEOUT_MS))
             && (200..300).contains(&res.status)
             && !res.body.is_empty()
             && res.body.len() <= MAX_IMAGE_BYTES
@@ -984,11 +1002,13 @@ fn fetch_image(raw_url: &str) -> Result<Value, String> {
     let chunks: Vec<&[u8]> = response.body.chunks(IMAGE_RAW_CHUNK_BYTES).collect();
     let total = chunks.len();
     for (index, chunk) in chunks.iter().enumerate() {
-        task.report(
-            (index + 1) as u32,
-            Some(total as u32),
-            Some("正在传输高清插图…"),
-        );
+        if let Some(task) = slow_task.as_ref() {
+            task.report(
+                (index + 1) as u32,
+                Some(total as u32),
+                Some("正在传输高清插图…"),
+            );
+        }
         let payload = json!({
             "type": "image-chunk",
             "url": raw_url,

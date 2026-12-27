@@ -127,10 +127,45 @@ function el(tag, className, text) {
 const imageDataCache = new Map(); // url -> dataUrl or blobUrl
 const imageErrorCache = new Map(); // url -> message
 const imageChunks = new Map(); // url -> { mime, total, received, parts: string[] }
-const imageQueue = [];
-const imagePending = new Set();
+const imageQueue = []; // { url, kind }
+const imageQueued = new Set(); // urls waiting in imageQueue (not yet dispatched)
+const imageInFlight = new Set(); // urls currently in-flight to host
 let imageActiveCount = 0;
-const MAX_CONCURRENT_IMAGES = 3;
+const MAX_CONCURRENT_IMAGES = 2;
+
+const imageObserver =
+  typeof IntersectionObserver === "function"
+    ? new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const node = entry.target;
+            imageObserver.unobserve(node);
+            const url = node.dataset.lazyUrl;
+            const kind = node.dataset.lazyKind || "cover";
+            if (url) enqueueImageFetch(url, false, kind);
+          }
+        },
+        { root: main, rootMargin: "180px 0px" }
+      )
+    : null;
+
+function observeLazyImage(node, url, kind) {
+  if (!url || imageDataCache.has(url) || imageErrorCache.has(url)) return;
+  if (!imageObserver) {
+    enqueueImageFetch(url, false, kind);
+    return;
+  }
+  node.dataset.lazyUrl = url;
+  node.dataset.lazyKind = kind;
+  imageObserver.observe(node);
+}
+
+function clearPendingImageQueue() {
+  imageQueue.length = 0;
+  imageQueued.clear();
+  if (imageObserver) imageObserver.disconnect();
+}
 
 function base64ChunksToBlobUrl(chunks, mime) {
   try {
@@ -158,11 +193,12 @@ function clearImageMemoryCache() {
   imageDataCache.clear();
   imageErrorCache.clear();
   imageChunks.clear();
+  clearPendingImageQueue();
 }
 
-function enqueueImageFetch(url, force = false) {
+function enqueueImageFetch(url, force = false, kind = "cover") {
   if (!url) return;
-  if (!force && (imageDataCache.has(url) || imagePending.has(url))) return;
+  if (!force && (imageDataCache.has(url) || imageQueued.has(url) || imageInFlight.has(url))) return;
   if (force) {
     const prev = imageDataCache.get(url);
     if (typeof prev === "string" && prev.startsWith("blob:")) {
@@ -174,17 +210,24 @@ function enqueueImageFetch(url, force = false) {
     imageErrorCache.delete(url);
     imageChunks.delete(url);
   }
-  imagePending.add(url);
-  imageQueue.push(url);
+  if (!imageQueued.has(url) && !imageInFlight.has(url)) {
+    imageQueued.add(url);
+    const item = { url, kind };
+    if (kind === "chapter") imageQueue.unshift(item);
+    else imageQueue.push(item);
+  }
   drainImageQueue();
 }
 
 function drainImageQueue() {
   while (imageActiveCount < MAX_CONCURRENT_IMAGES && imageQueue.length > 0) {
-    const url = imageQueue.shift();
-    if (!url) continue;
+    const item = imageQueue.shift();
+    if (!item || !item.url) continue;
+    imageQueued.delete(item.url);
+    if (imageDataCache.has(item.url) || imageInFlight.has(item.url)) continue;
+    imageInFlight.add(item.url);
     imageActiveCount += 1;
-    post({ type: "fetch-image", url });
+    post({ type: "fetch-image", url: item.url, kind: item.kind });
   }
 }
 
@@ -199,7 +242,7 @@ function populateCover(box, url, title, rank) {
   } else {
     box.append(document.createTextNode((title || "书").trim().slice(0, 1)));
     if (url && !imageErrorCache.has(url)) {
-      enqueueImageFetch(url);
+      observeLazyImage(box, url, "cover");
     }
   }
   if (rank && rank > 0) {
@@ -231,7 +274,7 @@ function populateFigure(figure, url, alt) {
     retry.addEventListener("click", () => {
       imageErrorCache.delete(url);
       populateFigure(figure, url, alt);
-      enqueueImageFetch(url, true);
+      enqueueImageFetch(url, true, "chapter");
     });
     const openBrowser = el("button", null, "浏览器看原图");
     openBrowser.addEventListener("click", () => {
@@ -244,7 +287,7 @@ function populateFigure(figure, url, alt) {
   }
 
   figure.append(el("div", "img-placeholder", alt ? `正在加载插图：${alt}…` : "正在加载插图…"));
-  enqueueImageFetch(url);
+  observeLazyImage(figure, url, "chapter");
 }
 
 function refreshImagesForUrl(url) {
@@ -342,6 +385,7 @@ function syncChrome() {
 }
 
 function switchTab(tab) {
+  clearPendingImageQueue();
   state.activeTab = tab;
   syncChrome();
   if (tab === "store") {
@@ -943,6 +987,7 @@ function renderStore() {
 /* ==================== Reader View ==================== */
 
 function openBook(book) {
+  clearPendingImageQueue();
   state.bookId = book.id;
   state.bookTitle = book.title || "微信读书";
   state.author = book.author || "";
@@ -963,6 +1008,7 @@ function openBook(book) {
 }
 
 function openBookNotesDirectly(book) {
+  clearPendingImageQueue();
   state.bookId = book.id;
   state.bookTitle = book.title || "微信读书";
   state.author = book.author || "";
@@ -979,6 +1025,7 @@ function openBookNotesDirectly(book) {
 }
 
 function loadChapter(uid, force = false) {
+  clearPendingImageQueue();
   window.clearTimeout(prefetchTimer);
   const idx = state.chapters.findIndex((c) => c.uid === uid);
   const ch = state.chapters[idx] || { uid, title: "", idx: idx >= 0 ? idx + 1 : 0 };
@@ -1675,7 +1722,7 @@ function onMessage(raw) {
 
     case "image-data":
       imageActiveCount = Math.max(0, imageActiveCount - 1);
-      imagePending.delete(message.url);
+      imageInFlight.delete(message.url);
       imageChunks.delete(message.url);
       if (message.url && message.dataUrl) {
         imageDataCache.set(message.url, message.dataUrl);
@@ -1700,7 +1747,7 @@ function onMessage(raw) {
       if (entry.received >= entry.total) {
         imageChunks.delete(url);
         imageActiveCount = Math.max(0, imageActiveCount - 1);
-        imagePending.delete(url);
+        imageInFlight.delete(url);
         const blobUrl = base64ChunksToBlobUrl(entry.parts, entry.mime);
         imageDataCache.set(url, blobUrl);
         imageErrorCache.delete(url);
@@ -1712,7 +1759,7 @@ function onMessage(raw) {
 
     case "image-error":
       imageActiveCount = Math.max(0, imageActiveCount - 1);
-      imagePending.delete(message.url);
+      imageInFlight.delete(message.url);
       imageChunks.delete(message.url);
       if (message.url) {
         imageErrorCache.set(message.url, message.message || "图片加载失败");
