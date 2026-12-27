@@ -65,6 +65,13 @@ const state = {
   bookId: "",
   bookTitle: "",
   author: "",
+  isMp: false,
+  mpHasMore: false,
+  mpNextOffset: 0,
+  mpSource: "",
+  mpDegraded: false,
+  mpNotice: "",
+  mpLoadingMore: false,
   chapters: [],
   chapterUid: 0,
   cloudChapterUid: 0,
@@ -89,6 +96,7 @@ let nextReqId = 1;
 const pendingReqs = {
   shelf: 0,
   book: 0,
+  mpMore: 0,
   chapter: 0,
   notes: 0,
   thoughts: 0,
@@ -97,6 +105,28 @@ const pendingReqs = {
 };
 let scrollTimer = 0;
 let prefetchTimer = 0;
+
+function isMpId(id) {
+  return typeof id === "string" && id.startsWith("MP_WXS_");
+}
+
+function formatPublishDate(unixSecs) {
+  if (!unixSecs || unixSecs <= 0) return "";
+  const d = new Date(unixSecs * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay = (a, b) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  if (sameDay(d, now)) return "今天";
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameDay(d, yesterday)) return "昨天";
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  if (d.getFullYear() === now.getFullYear()) return `${mm}-${dd}`;
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
 
 function post(message, trackKey) {
   const reqId = nextReqId++;
@@ -323,6 +353,7 @@ function openImageLightbox(dataUrl, caption) {
   });
   overlay.append(closeBtn, img);
   if (caption) overlay.append(el("p", "lightbox-caption", caption));
+  overlay.append(el("p", "lightbox-hint", "点击图片缩放 · Esc 关闭"));
   document.body.append(overlay);
 }
 
@@ -550,6 +581,14 @@ function sortBooks(list) {
 function buildBookBuckets(books) {
   const mode = state.prefs.shelfGroup || "all";
   if (mode === "all") return [{ key: "all", name: "", books }];
+  if (mode === "books") {
+    const onlyBooks = books.filter((b) => !isMpId(b.id));
+    return onlyBooks.length > 0 ? [{ key: "books", name: "", books: onlyBooks }] : [];
+  }
+  if (mode === "mp") {
+    const onlyMp = books.filter((b) => isMpId(b.id));
+    return onlyMp.length > 0 ? [{ key: "mp", name: "", books: onlyMp }] : [];
+  }
   if (mode === "status") {
     const reading = [];
     const unread = [];
@@ -593,7 +632,7 @@ function buildBookBuckets(books) {
 }
 
 function renderBookCard(book) {
-  const isMp = typeof book.id === "string" && book.id.startsWith("MP_WXS_");
+  const isMp = isMpId(book.id);
   const card = el("div", "book-card clickable");
 
   const cover = el("div", "book-cover");
@@ -678,7 +717,7 @@ function renderShelf() {
   const toolbar = el("div", "toolbar-row");
   const search = document.createElement("input");
   search.type = "search";
-  search.placeholder = `筛选书架（${state.books.length} 本，按书名/作者）`;
+  search.placeholder = `筛选书架（${state.books.length} 项，按书名/作者）`;
   search.value = state.shelfSearch;
   const refresh = el("button", null, "刷新");
   refresh.addEventListener("click", () => {
@@ -688,13 +727,26 @@ function renderShelf() {
   toolbar.append(search, refresh);
   wrap.append(toolbar);
 
+  const mpCount = state.books.filter((b) => isMpId(b.id)).length;
+  const bookCount = state.books.length - mpCount;
+  if (mpCount === 0 && (state.prefs.shelfGroup === "books" || state.prefs.shelfGroup === "mp")) {
+    state.prefs.shelfGroup = "all";
+  }
+
   const filterRow = el("div", "filter-row");
   const groupChips = el("div", "chip-row");
-  for (const [key, label] of [
+  const chipDefs = [
     ["all", "全部"],
+    ...(mpCount > 0
+      ? [
+          ["books", `书籍 (${bookCount})`],
+          ["mp", `公众号 (${mpCount})`],
+        ]
+      : []),
     ["archive", "云端分组"],
     ["status", "阅读状态"],
-  ]) {
+  ];
+  for (const [key, label] of chipDefs) {
     const chip = el("button", state.prefs.shelfGroup === key ? "active-chip" : "", label);
     chip.addEventListener("click", () => {
       state.prefs.shelfGroup = key;
@@ -752,6 +804,10 @@ function renderShelf() {
     }
 
     const buckets = buildBookBuckets(filtered);
+    if (buckets.length === 0) {
+      listWrap.append(el("p", "muted", "当前分类下没有匹配内容。"));
+      return;
+    }
     for (const bucket of buckets) {
       const block = el("div", "group-block");
       const forceExpand = !!q || buckets.length <= 4;
@@ -991,19 +1047,30 @@ function openBook(book) {
   state.bookId = book.id;
   state.bookTitle = book.title || "微信读书";
   state.author = book.author || "";
+  state.isMp = isMpId(book.id);
+  state.mpHasMore = false;
+  state.mpNextOffset = 0;
+  state.mpSource = "";
+  state.mpDegraded = false;
+  state.mpNotice = "";
+  state.mpLoadingMore = false;
   state.chapters = [];
   state.chapterUid = 0;
   state.cloudChapterUid = 0;
   state.chapterData = null;
   state.tocOpen = false;
+  state.tocFilter = "";
   state.notesOpen = false;
   state.findOpen = false;
+  state.findQuery = "";
   state.thoughtsList = [];
   state.thoughtsUid = 0;
   state.activeTab = "reader";
   syncChrome();
   showBanner("");
-  main.replaceChildren(el("p", "muted", `正在打开《${state.bookTitle}》目录…`));
+  main.replaceChildren(
+    el("p", "muted", state.isMp ? `正在获取「${state.bookTitle}」文章列表…` : `正在打开《${state.bookTitle}》目录…`)
+  );
   post({ type: "book", bookId: book.id }, "book");
 }
 
@@ -1012,6 +1079,13 @@ function openBookNotesDirectly(book) {
   state.bookId = book.id;
   state.bookTitle = book.title || "微信读书";
   state.author = book.author || "";
+  state.isMp = isMpId(book.id);
+  state.mpHasMore = false;
+  state.mpNextOffset = 0;
+  state.mpSource = "";
+  state.mpDegraded = false;
+  state.mpNotice = "";
+  state.mpLoadingMore = false;
   state.notesOpen = true;
   state.notesSubTab = "mine";
   state.notesLoading = true;
@@ -1024,6 +1098,21 @@ function openBookNotesDirectly(book) {
   post({ type: "notes", bookId: book.id }, "notes");
 }
 
+function requestMoreMpArticles() {
+  if (!state.isMp || !state.mpHasMore || state.mpLoadingMore || !state.bookId) return;
+  state.mpLoadingMore = true;
+  syncReaderSlots();
+  post(
+    {
+      type: "mp-more",
+      bookId: state.bookId,
+      offset: state.mpNextOffset,
+      source: state.mpSource,
+    },
+    "mpMore"
+  );
+}
+
 function loadChapter(uid, force = false) {
   clearPendingImageQueue();
   window.clearTimeout(prefetchTimer);
@@ -1034,7 +1123,9 @@ function loadChapter(uid, force = false) {
   state.findHits = [];
   state.findIndex = -1;
   showBanner("");
-  main.replaceChildren(el("p", "muted", `正在加载「${ch.title || "章节"}」…`));
+  main.replaceChildren(
+    el("p", "muted", `正在加载「${ch.title || (state.isMp ? "文章" : "章节")}」…`)
+  );
   post(
     {
       type: "chapter",
@@ -1059,6 +1150,7 @@ function goChapter(index) {
 
 function scheduleNextChapterPrefetch() {
   window.clearTimeout(prefetchTimer);
+  if (state.isMp) return;
   const idx = state.chapters.findIndex((c) => c.uid === state.chapterUid);
   const nextCh = idx >= 0 ? state.chapters[idx + 1] : null;
   if (!nextCh || !state.bookId) return;
@@ -1075,7 +1167,7 @@ function countChapterWords(message) {
   const blocks = Array.isArray(message.blocks) ? message.blocks : [];
   if (blocks.length > 0) {
     return blocks
-      .filter((b) => b.kind !== "image")
+      .filter((b) => b.kind !== "image" && b.kind !== "divider")
       .reduce((acc, b) => acc + (b.text || "").replace(/\s+/g, "").length, 0);
   }
   return (message.paragraphs || []).reduce((acc, p) => acc + p.replace(/\s+/g, "").length, 0);
@@ -1083,21 +1175,141 @@ function countChapterWords(message) {
 
 function updateScrollProgressLine() {
   const bar = document.querySelector("#scroll-progress-bar");
-  if (!bar) return;
   const maxScroll = main.scrollHeight - main.clientHeight;
   const pct = maxScroll > 0 ? Math.min(100, Math.max(0, (main.scrollTop / maxScroll) * 100)) : 100;
-  bar.style.width = `${pct.toFixed(1)}%`;
+  if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+
+  const counter = document.querySelector("#reader-counter");
+  if (counter) {
+    const idx = state.chapters.findIndex((c) => c.uid === state.chapterUid);
+    const base = state.chapters.length > 0 && idx >= 0 ? `${idx + 1} / ${state.chapters.length}` : "";
+    const pctText = maxScroll > 20 ? `${Math.round(pct)}%` : "";
+    counter.textContent = base && pctText ? `${base} · ${pctText}` : base || pctText;
+  }
+
+  const topBtn = document.querySelector("#back-to-top");
+  if (topBtn) {
+    topBtn.hidden = main.scrollTop < 420;
+  }
+}
+
+function closeFindBar() {
+  const hadQuery = state.findQuery.trim().length > 0;
+  state.findOpen = false;
+  state.findQuery = "";
+  state.findHits = [];
+  state.findIndex = -1;
+  syncReaderSlots();
+  if (hadQuery && state.chapterData) {
+    const bodyEl = document.querySelector(".chapter-body");
+    if (bodyEl) renderChapterBlocks(bodyEl, state.chapterData, "");
+  }
+}
+
+function buildFindBar() {
+  const findBar = el("div", "find-bar");
+  const findInput = document.createElement("input");
+  findInput.id = "chapter-find-input";
+  findInput.type = "search";
+  findInput.placeholder = state.isMp ? "在本文中搜索…" : "在本章中搜索…";
+  findInput.value = state.findQuery;
+  const countSpan = el("span", "find-count", "");
+  const prevHit = el("button", null, "↑");
+  const nextHit = el("button", null, "↓");
+  const closeFind = el("button", null, "×");
+
+  const runFind = (advance = 0) => {
+    state.findQuery = findInput.value;
+    const bodyEl = document.querySelector(".chapter-body");
+    if (!bodyEl || !state.chapterData) return;
+    renderChapterBlocks(bodyEl, state.chapterData, state.findQuery);
+    state.findHits = Array.from(bodyEl.querySelectorAll("mark.hit"));
+    if (state.findHits.length === 0) {
+      state.findIndex = -1;
+      countSpan.textContent = state.findQuery.trim() ? "0 / 0" : "";
+      return;
+    }
+    if (advance === 0) state.findIndex = 0;
+    else state.findIndex = (state.findIndex + advance + state.findHits.length) % state.findHits.length;
+    state.findHits.forEach((m, i) => m.classList.toggle("current", i === state.findIndex));
+    state.findHits[state.findIndex].scrollIntoView({ behavior: "smooth", block: "center" });
+    countSpan.textContent = `${state.findIndex + 1} / ${state.findHits.length}`;
+  };
+
+  findInput.addEventListener("input", () => runFind(0));
+  findInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") runFind(event.shiftKey ? -1 : 1);
+    if (event.key === "Escape") closeFindBar();
+  });
+  prevHit.addEventListener("click", () => runFind(-1));
+  nextHit.addEventListener("click", () => runFind(1));
+  closeFind.addEventListener("click", closeFindBar);
+  findBar.append(findInput, countSpan, prevHit, nextHit, closeFind);
+  return findBar;
+}
+
+/**
+ * Updates reader toolbar buttons, find bar, TOC/Notes drawer, and next-chapter
+ * controls in-place without tearing down `.chapter-body` or redrawing images.
+ */
+function syncReaderSlots() {
+  const tocBtn = document.querySelector("#reader-toc-btn");
+  if (tocBtn) tocBtn.classList.toggle("active-chip", state.tocOpen);
+  const findBtn = document.querySelector("#reader-find-btn");
+  if (findBtn) findBtn.classList.toggle("active-chip", state.findOpen);
+  const notesBtn = document.querySelector("#reader-notes-btn");
+  if (notesBtn) notesBtn.classList.toggle("active-chip", state.notesOpen);
+
+  const findSlot = document.querySelector("#find-slot");
+  if (findSlot) {
+    if (state.findOpen && !findSlot.querySelector(".find-bar")) {
+      findSlot.replaceChildren(buildFindBar());
+    } else if (!state.findOpen && findSlot.childNodes.length > 0) {
+      findSlot.replaceChildren();
+    }
+  }
+
+  const drawerSlot = document.querySelector("#drawer-slot");
+  if (drawerSlot) {
+    drawerSlot.replaceChildren();
+    if (state.tocOpen) drawerSlot.append(buildTocPanel());
+    else if (state.notesOpen && !state.isMp) drawerSlot.append(buildNotesPanel());
+  }
+
+  const idx = state.chapters.findIndex((c) => c.uid === state.chapterUid);
+  const hasNext = idx >= 0 && idx < state.chapters.length - 1;
+  const navNext = document.querySelector("#reader-next-btn");
+  if (navNext) navNext.disabled = !hasNext;
+
+  const footerNext = document.querySelector("#reader-footer-next");
+  if (footerNext) {
+    if (hasNext) {
+      footerNext.disabled = false;
+      footerNext.textContent = state.isMp ? "下一篇 →" : "下一章 →";
+    } else if (state.isMp && state.mpHasMore) {
+      footerNext.disabled = state.mpLoadingMore;
+      footerNext.textContent = state.mpLoadingMore ? "正在加载更多…" : "加载更多历史文章";
+    } else {
+      footerNext.disabled = true;
+      footerNext.textContent = state.isMp ? "已是已加载末篇" : "下一章 →";
+    }
+  }
+
+  updateScrollProgressLine();
 }
 
 function renderChapter(message, restoreScroll = true) {
   state.chapterData = message;
   state.chapterUid = message.chapterUid;
+  state.isMp = typeof message.isMp === "boolean" ? message.isMp : isMpId(message.bookId || state.bookId);
+  if (state.isMp) state.notesOpen = false;
   state.activeTab = "reader";
   syncChrome();
 
   const chapters = state.chapters;
   const index = chapters.findIndex((c) => c.uid === message.chapterUid);
-  const chapter = chapters[index] || { title: "本章", uid: message.chapterUid };
+  const chapter = chapters[index] || { title: state.isMp ? "本文" : "本章", uid: message.chapterUid };
+  const unit = state.isMp ? "篇" : "章";
 
   main.replaceChildren();
   const wrap = el("article", "reader");
@@ -1105,44 +1317,63 @@ function renderChapter(message, restoreScroll = true) {
   // Single compact sticky reader toolbar
   const nav = el("div", "reader-nav");
   const navLeft = el("div", "reader-nav-left");
-  const tocBtn = el("button", state.tocOpen ? "active-chip" : "", "目录");
+  const tocBtn = el("button", state.tocOpen ? "active-chip" : "", state.isMp ? "文章" : "目录");
+  tocBtn.id = "reader-toc-btn";
+  tocBtn.title = state.isMp ? "文章列表 (T)" : "目录 (T)";
   tocBtn.addEventListener("click", () => {
     state.tocOpen = !state.tocOpen;
     if (state.tocOpen) state.notesOpen = false;
-    renderChapter(state.chapterData, false);
+    syncReaderSlots();
+    if (state.tocOpen) {
+      const active = document.querySelector(".toc-item.current");
+      if (active) active.scrollIntoView({ block: "nearest" });
+    }
   });
   const counter = el(
     "span",
     "chapter-counter",
     chapters.length > 0 && index >= 0 ? `${index + 1} / ${chapters.length}` : ""
   );
+  counter.id = "reader-counter";
   navLeft.append(tocBtn, counter);
 
   const navRight = el("div", "reader-nav-right");
   const findBtn = el("button", state.findOpen ? "active-chip" : "", "搜索");
-  findBtn.title = "章内搜索 (Ctrl+F)";
+  findBtn.id = "reader-find-btn";
+  findBtn.title = state.isMp ? "文内搜索 (Ctrl+F)" : "章内搜索 (Ctrl+F)";
   findBtn.addEventListener("click", () => {
-    state.findOpen = !state.findOpen;
-    renderChapter(state.chapterData, false);
-    if (state.findOpen) document.querySelector("#chapter-find-input")?.focus();
-  });
-  const notesBtn = el("button", state.notesOpen ? "active-chip" : "", "笔记");
-  notesBtn.title = "查看我的划线笔记与本章书友想法";
-  notesBtn.addEventListener("click", () => {
-    state.notesOpen = !state.notesOpen;
-    if (state.notesOpen) {
-      state.tocOpen = false;
-      if (state.notesSubTab === "mine") {
-        state.notesLoading = true;
-        post({ type: "notes", bookId: state.bookId }, "notes");
-      } else {
-        loadChapterThoughts();
-      }
+    if (state.findOpen) {
+      closeFindBar();
+    } else {
+      state.findOpen = true;
+      syncReaderSlots();
+      document.querySelector("#chapter-find-input")?.focus();
     }
-    renderChapter(state.chapterData, false);
   });
+  navRight.append(findBtn);
+
+  if (!state.isMp) {
+    const notesBtn = el("button", state.notesOpen ? "active-chip" : "", "笔记");
+    notesBtn.id = "reader-notes-btn";
+    notesBtn.title = "查看我的划线笔记与本章书友想法";
+    notesBtn.addEventListener("click", () => {
+      state.notesOpen = !state.notesOpen;
+      if (state.notesOpen) {
+        state.tocOpen = false;
+        if (state.notesSubTab === "mine") {
+          state.notesLoading = true;
+          post({ type: "notes", bookId: state.bookId }, "notes");
+        } else {
+          loadChapterThoughts();
+        }
+      }
+      syncReaderSlots();
+    });
+    navRight.append(notesBtn);
+  }
+
   const editorBtn = el("button", null, "编辑器");
-  editorBtn.title = "在 OpenIDEA 编辑器中以 Markdown 打开当前章";
+  editorBtn.title = `在 OpenIDEA 编辑器中以 Markdown 打开当前${unit}`;
   editorBtn.addEventListener("click", () => {
     post({
       type: "read-in-editor",
@@ -1154,77 +1385,34 @@ function renderChapter(message, restoreScroll = true) {
     });
   });
   const prev = el("button", null, "‹");
-  prev.title = "上一章 (←)";
+  prev.title = `上一${unit} (←)`;
   prev.disabled = index <= 0;
   prev.addEventListener("click", () => goChapter(index - 1));
   const next = el("button", null, "›");
-  next.title = "下一章 (→)";
+  next.id = "reader-next-btn";
+  next.title = `下一${unit} (→)`;
   next.disabled = index < 0 || index >= chapters.length - 1;
   next.addEventListener("click", () => goChapter(index + 1));
 
-  navRight.append(findBtn, notesBtn, editorBtn, prev, next);
+  navRight.append(editorBtn, prev, next);
   const progressBar = el("div", "scroll-progress-bar");
   progressBar.id = "scroll-progress-bar";
   nav.append(navLeft, navRight, progressBar);
   wrap.append(nav);
 
-  // In-chapter find bar
-  if (state.findOpen) {
-    const findBar = el("div", "find-bar");
-    const findInput = document.createElement("input");
-    findInput.id = "chapter-find-input";
-    findInput.type = "search";
-    findInput.placeholder = "在本章中搜索…";
-    findInput.value = state.findQuery;
-    const countSpan = el("span", "find-count", "");
-    const prevHit = el("button", null, "↑");
-    const nextHit = el("button", null, "↓");
-    const closeFind = el("button", null, "×");
+  // Dedicated zero-flicker slots for find bar and TOC / Notes drawer
+  const findSlot = el("div", null);
+  findSlot.id = "find-slot";
+  const drawerSlot = el("div", null);
+  drawerSlot.id = "drawer-slot";
+  wrap.append(findSlot, drawerSlot);
 
-    const runFind = (advance = 0) => {
-      state.findQuery = findInput.value;
-      const bodyEl = document.querySelector(".chapter-body");
-      if (!bodyEl) return;
-      renderChapterBlocks(bodyEl, message, state.findQuery);
-      state.findHits = Array.from(bodyEl.querySelectorAll("mark.hit"));
-      if (state.findHits.length === 0) {
-        state.findIndex = -1;
-        countSpan.textContent = state.findQuery.trim() ? "0 / 0" : "";
-        return;
-      }
-      if (advance === 0) state.findIndex = 0;
-      else state.findIndex = (state.findIndex + advance + state.findHits.length) % state.findHits.length;
-      state.findHits.forEach((m, i) => m.classList.toggle("current", i === state.findIndex));
-      state.findHits[state.findIndex].scrollIntoView({ behavior: "smooth", block: "center" });
-      countSpan.textContent = `${state.findIndex + 1} / ${state.findHits.length}`;
-    };
-
-    findInput.addEventListener("input", () => runFind(0));
-    findInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") runFind(event.shiftKey ? -1 : 1);
-      if (event.key === "Escape") {
-        state.findOpen = false;
-        state.findQuery = "";
-        renderChapter(state.chapterData, false);
-      }
-    });
-    prevHit.addEventListener("click", () => runFind(-1));
-    nextHit.addEventListener("click", () => runFind(1));
-    closeFind.addEventListener("click", () => {
-      state.findOpen = false;
-      state.findQuery = "";
-      renderChapter(state.chapterData, false);
-    });
-    findBar.append(findInput, countSpan, prevHit, nextHit, closeFind);
-    wrap.append(findBar);
-  }
-
-  if (state.tocOpen) wrap.append(buildTocPanel());
-  if (state.notesOpen) wrap.append(buildNotesPanel());
-
-  // Clean book subtitle + chapter title + word count / reading time
+  // Clean book subtitle + chapter title + word count / reading time / MP publish date
   const subhead = el("div", "reader-subhead");
-  subhead.append(el("span", "reader-book-label", state.bookTitle));
+  const pubDate = chapter.publishTime ? formatPublishDate(chapter.publishTime) : "";
+  subhead.append(
+    el("span", "reader-book-label", pubDate ? `${state.bookTitle} · ${pubDate}` : state.bookTitle)
+  );
   subhead.append(el("h1", "chapter-title", chapter.title));
 
   const words = countChapterWords(message);
@@ -1235,12 +1423,20 @@ function renderChapter(message, restoreScroll = true) {
   );
 
   const pills = el("div", "row-actions");
+  if (state.isMp && chapter.docUrl) {
+    const origBtn = el("button", null, "原文");
+    origBtn.title = "在系统浏览器中打开微信公众号原文";
+    origBtn.addEventListener("click", () => {
+      post({ type: "open-external", articleUrl: chapter.docUrl });
+    });
+    pills.append(origBtn);
+  }
   if (message.fromCache) {
     const reloadBtn = el("button", null, "已缓存 · 刷新");
     reloadBtn.addEventListener("click", () => loadChapter(chapter.uid, true));
     pills.append(reloadBtn);
   }
-  if (state.cloudChapterUid && state.cloudChapterUid !== message.chapterUid) {
+  if (!state.isMp && state.cloudChapterUid && state.cloudChapterUid !== message.chapterUid) {
     const cloudCh = chapters.find((c) => c.uid === state.cloudChapterUid);
     const syncBtn = el(
       "button",
@@ -1265,7 +1461,7 @@ function renderChapter(message, restoreScroll = true) {
   if (message.encrypted) {
     const empty = el("div", "empty-card");
     empty.append(
-      el("strong", null, "未能直接解析本章正文"),
+      el("strong", null, `未能直接解析本${unit}正文`),
       el(
         "p",
         "muted",
@@ -1282,7 +1478,7 @@ function renderChapter(message, restoreScroll = true) {
     wrap.append(empty);
   } else if (!hasBlocks && !hasParagraphs) {
     const empty = el("div", "empty-card");
-    empty.append(el("p", "muted", "这一章没有可显示的正文内容。"));
+    empty.append(el("p", "muted", `这一${unit}没有可显示的正文内容。`));
     const openWeb = el("button", null, "在浏览器中查看");
     openWeb.addEventListener("click", () => post({ type: "open-external", bookId: state.bookId }));
     empty.append(openWeb);
@@ -1294,28 +1490,47 @@ function renderChapter(message, restoreScroll = true) {
   }
 
   if (message.truncated) {
-    wrap.append(el("p", "muted", "这一章特别长，末尾部分已被截断，可点击「浏览器」阅读完整内容。"));
+    wrap.append(el("p", "muted", `这一${unit}特别长，末尾部分已被截断，可点击「浏览器」阅读完整内容。`));
   }
 
   // Bottom chapter navigation bar
   const footer = el("div", "reader-footer");
-  const bPrev = el("button", null, "← 上一章");
-  const bToc = el("button", null, "目录");
-  const bNext = el("button", "primary", "下一章 →");
+  const bPrev = el("button", null, `← 上一${unit}`);
+  const bToc = el("button", null, state.isMp ? "文章列表" : "目录");
+  const bNext = el("button", "primary", `下一${unit} →`);
+  bNext.id = "reader-footer-next";
   bPrev.disabled = index <= 0;
-  bNext.disabled = index < 0 || index >= chapters.length - 1;
   bPrev.addEventListener("click", () => goChapter(index - 1));
   bToc.addEventListener("click", () => {
     state.tocOpen = true;
     state.notesOpen = false;
-    renderChapter(state.chapterData, false);
+    syncReaderSlots();
     main.scrollTop = 0;
   });
-  bNext.addEventListener("click", () => goChapter(index + 1));
+  bNext.addEventListener("click", () => {
+    const curIdx = state.chapters.findIndex((c) => c.uid === state.chapterUid);
+    if (curIdx >= 0 && curIdx < state.chapters.length - 1) {
+      goChapter(curIdx + 1);
+    } else if (state.isMp && state.mpHasMore) {
+      requestMoreMpArticles();
+    }
+  });
   footer.append(bPrev, bToc, bNext);
   wrap.append(footer);
 
+  // Quiet floating back-to-top button
+  const topBtn = el("button", "back-to-top", "↑");
+  topBtn.id = "back-to-top";
+  topBtn.type = "button";
+  topBtn.title = "回到顶部";
+  topBtn.hidden = true;
+  topBtn.addEventListener("click", () => {
+    main.scrollTo({ top: 0, behavior: "smooth" });
+  });
+  wrap.append(topBtn);
+
   main.append(wrap);
+  syncReaderSlots();
 
   if (state.tocOpen) {
     const active = document.querySelector(".toc-item.current");
@@ -1379,10 +1594,25 @@ function renderChapterBlocks(container, message, query) {
       continue;
     }
 
+    if (block.kind === "divider") {
+      container.append(el("hr", "chapter-divider"));
+      continue;
+    }
+
+    if (block.kind === "code") {
+      const pre = el("pre", "chapter-code");
+      const code = document.createElement("code");
+      appendHighlightedText(code, block.text || "", query);
+      pre.append(code);
+      container.append(pre);
+      continue;
+    }
+
     let node;
     if (block.kind === "heading") node = document.createElement("h2");
     else if (block.kind === "subheading") node = document.createElement("h3");
     else if (block.kind === "quote") node = document.createElement("blockquote");
+    else if (block.kind === "list-item") node = el("div", "chapter-li");
     else node = document.createElement("p");
 
     if (Array.isArray(block.parts) && block.parts.length > 0) {
@@ -1430,17 +1660,29 @@ function renderChapterBlocks(container, message, query) {
 function buildTocPanel() {
   const card = el("div", "panel-card");
   const head = el("div", "panel-head");
-  head.append(el("strong", null, `目录（${state.chapters.length} 章）`));
+  const titleLabel = state.isMp
+    ? `文章列表（已加载 ${state.chapters.length} 篇）`
+    : `目录（${state.chapters.length} 章）`;
+  head.append(el("strong", null, titleLabel));
+
+  const headActions = el("div", "row-actions");
+  const refreshBtn = el("button", null, "刷新");
+  refreshBtn.title = state.isMp ? "重新拉取最新文章列表" : "重新拉取目录";
+  refreshBtn.addEventListener("click", () => {
+    showBanner(state.isMp ? "正在刷新公众号文章列表…" : "正在刷新目录…");
+    post({ type: "book", bookId: state.bookId, force: true }, "book");
+  });
   const close = el("button", null, "收起");
   close.addEventListener("click", () => {
     state.tocOpen = false;
-    renderChapter(state.chapterData, false);
+    syncReaderSlots();
   });
-  head.append(close);
+  headActions.append(refreshBtn, close);
+  head.append(headActions);
 
   const filter = document.createElement("input");
   filter.type = "search";
-  filter.placeholder = "筛选章节标题…";
+  filter.placeholder = state.isMp ? "筛选已加载文章标题…" : "筛选章节标题…";
   filter.value = state.tocFilter;
 
   const list = el("div", "toc-list");
@@ -1451,12 +1693,23 @@ function buildTocPanel() {
       ? state.chapters.filter((c) => c.title.toLowerCase().includes(q))
       : state.chapters;
     if (items.length === 0) {
-      list.append(el("p", "muted", "没有匹配的章节"));
+      list.append(el("p", "muted", state.isMp ? "没有匹配的文章" : "没有匹配的章节"));
       return;
     }
     for (const ch of items) {
-      const btn = el("button", ch.uid === state.chapterUid ? "toc-item current" : "toc-item", ch.title);
+      const btn = el("button", ch.uid === state.chapterUid ? "toc-item current" : "toc-item");
       btn.dataset.level = String(ch.level || 1);
+      if (state.isMp && ch.publishTime) {
+        const row = el("span", "toc-item-row");
+        row.append(
+          el("span", "toc-item-title", ch.title),
+          el("span", "toc-date", formatPublishDate(ch.publishTime))
+        );
+        btn.title = ch.title;
+        btn.append(row);
+      } else {
+        btn.textContent = ch.title;
+      }
       btn.addEventListener("click", () => loadChapter(ch.uid));
       list.append(btn);
     }
@@ -1467,12 +1720,35 @@ function buildTocPanel() {
   });
 
   card.append(head, filter, list);
+
+  if (state.isMp && state.mpDegraded && state.mpNotice) {
+    const notice = el("div", "mp-notice");
+    notice.append(el("span", null, state.mpNotice));
+    const webBtn = el("button", null, "浏览器查看全部");
+    webBtn.addEventListener("click", () => {
+      post({ type: "open-external", bookId: state.bookId });
+    });
+    notice.append(webBtn);
+    card.append(notice);
+  }
+
+  if (state.isMp && state.mpHasMore) {
+    const moreBtn = el(
+      "button",
+      "toc-more-btn",
+      state.mpLoadingMore ? "正在加载更多历史文章…" : "加载更多历史文章"
+    );
+    moreBtn.disabled = state.mpLoadingMore;
+    moreBtn.addEventListener("click", requestMoreMpArticles);
+    card.append(moreBtn);
+  }
+
   drawToc();
   return card;
 }
 
 function loadChapterThoughts() {
-  if (!state.bookId || !state.chapterUid) return;
+  if (!state.bookId || !state.chapterUid || state.isMp) return;
   if (state.thoughtsUid === state.chapterUid && state.thoughtsList.length > 0) return;
   state.thoughtsLoading = true;
   state.thoughtsList = [];
@@ -1494,12 +1770,12 @@ function buildNotesPanel() {
     state.notesSubTab = "mine";
     state.notesLoading = true;
     post({ type: "notes", bookId: state.bookId }, "notes");
-    renderChapter(state.chapterData, false);
+    syncReaderSlots();
   });
   chapBtn.addEventListener("click", () => {
     state.notesSubTab = "chapter";
     loadChapterThoughts();
-    renderChapter(state.chapterData, false);
+    syncReaderSlots();
   });
   subTabs.append(mineBtn, chapBtn);
 
@@ -1519,7 +1795,7 @@ function buildNotesPanel() {
   const close = el("button", null, "收起");
   close.addEventListener("click", () => {
     state.notesOpen = false;
-    renderChapter(state.chapterData, false);
+    syncReaderSlots();
   });
   actions.append(close);
   head.append(subTabs, actions);
@@ -1663,6 +1939,13 @@ function onMessage(raw) {
       state.bookId = "";
       state.bookTitle = "";
       state.author = "";
+      state.isMp = false;
+      state.mpHasMore = false;
+      state.mpNextOffset = 0;
+      state.mpSource = "";
+      state.mpDegraded = false;
+      state.mpNotice = "";
+      state.mpLoadingMore = false;
       state.chapters = [];
       state.chapterUid = 0;
       state.chapterData = null;
@@ -1697,12 +1980,45 @@ function onMessage(raw) {
 
     case "book": {
       if (isStale(message, "book")) return;
+      state.isMp = typeof message.isMp === "boolean" ? message.isMp : isMpId(message.bookId || state.bookId);
       state.chapters = message.chapters || [];
       state.cloudChapterUid = message.cloudChapterUid || 0;
-      if (message.fromCache) showBanner("网络波动，已从本地缓存加载目录");
+      state.mpHasMore = !!message.mpHasMore;
+      state.mpNextOffset = Number(message.mpNextOffset) || 0;
+      state.mpSource = message.mpSource || "";
+      state.mpDegraded = !!message.mpDegraded;
+      state.mpNotice = message.mpNotice || "";
+      state.mpLoadingMore = false;
+      if (message.fromCache && !state.isMp) {
+        showBanner("网络波动，已从本地缓存加载目录");
+      } else {
+        showBanner("");
+      }
       const targetUid = message.resumeUid || state.chapters[0]?.uid;
       if (targetUid) loadChapter(targetUid);
-      else showBanner("这本书没有可读的章节", true);
+      else showBanner(state.isMp ? "该公众号暂无可读文章" : "这本书没有可读的章节", true);
+      break;
+    }
+
+    case "mp-more": {
+      if (isStale(message, "mpMore")) return;
+      if (message.bookId && message.bookId !== state.bookId) return;
+      state.mpLoadingMore = false;
+      state.chapters = message.chapters || state.chapters;
+      state.mpHasMore = !!message.mpHasMore;
+      state.mpNextOffset = Number(message.mpNextOffset) || state.mpNextOffset;
+      state.mpSource = message.mpSource || state.mpSource;
+      state.mpDegraded = !!message.mpDegraded;
+      state.mpNotice = message.mpNotice || "";
+      const added = Number(message.addedCount) || 0;
+      if (added > 0) {
+        showBanner(`已加载 ${added} 篇历史文章（共 ${state.chapters.length} 篇）`);
+      } else if (!state.mpHasMore) {
+        showBanner("已到达历史文章末尾");
+      }
+      if (state.activeTab === "reader" && state.chapterData) {
+        syncReaderSlots();
+      }
       break;
     }
 
@@ -1772,7 +2088,7 @@ function onMessage(raw) {
       if (isStale(message, "notes")) return;
       state.notesLoading = false;
       state.notesList = message.notes || [];
-      if (state.activeTab === "reader" && state.chapterData) renderChapter(state.chapterData, false);
+      if (state.activeTab === "reader" && state.chapterData) syncReaderSlots();
       break;
 
     case "chapter-thoughts":
@@ -1780,7 +2096,7 @@ function onMessage(raw) {
       state.thoughtsLoading = false;
       state.thoughtsUid = message.chapterUid || 0;
       state.thoughtsList = message.thoughts || [];
-      if (state.activeTab === "reader" && state.chapterData) renderChapter(state.chapterData, false);
+      if (state.activeTab === "reader" && state.chapterData) syncReaderSlots();
       break;
 
     case "category-books":
@@ -1819,7 +2135,7 @@ function onMessage(raw) {
       break;
 
     case "editor-opened":
-      showBanner("已在编辑器标签中打开当前章节");
+      showBanner("已在编辑器标签中打开当前内容");
       break;
 
     case "notes-exported":
@@ -1837,6 +2153,7 @@ function onMessage(raw) {
       state.storeLoading = false;
       state.notesLoading = false;
       state.thoughtsLoading = false;
+      state.mpLoadingMore = false;
       showBanner(message.message || "操作失败", true);
       if (message.message && message.message.includes("登录已失效")) {
         state.loggedIn = false;
@@ -1864,6 +2181,8 @@ function onMessage(raw) {
         actions.append(backBtn);
         card.append(actions);
         main.replaceChildren(card);
+      } else if (state.activeTab === "reader" && state.chapterData) {
+        syncReaderSlots();
       } else if (state.loginMode === "cookie" && !state.loggedIn) {
         renderLogin();
       }
@@ -1991,7 +2310,7 @@ document.addEventListener("keydown", (event) => {
   ) {
     event.preventDefault();
     state.findOpen = true;
-    renderChapter(state.chapterData, false);
+    syncReaderSlots();
     document.querySelector("#chapter-find-input")?.focus();
     return;
   }
@@ -2014,9 +2333,11 @@ document.addEventListener("keydown", (event) => {
     if (state.activeTab === "reader" && (state.tocOpen || state.notesOpen || state.findOpen)) {
       state.tocOpen = false;
       state.notesOpen = false;
-      state.findOpen = false;
-      state.findQuery = "";
-      if (state.chapterData) renderChapter(state.chapterData, false);
+      if (state.findOpen) {
+        closeFindBar();
+      } else {
+        syncReaderSlots();
+      }
       return;
     }
   }
@@ -2034,7 +2355,11 @@ document.addEventListener("keydown", (event) => {
   } else if (event.key === "t" || event.key === "T") {
     state.tocOpen = !state.tocOpen;
     state.notesOpen = false;
-    renderChapter(state.chapterData, false);
+    syncReaderSlots();
+    if (state.tocOpen) {
+      const active = document.querySelector(".toc-item.current");
+      if (active) active.scrollIntoView({ block: "nearest" });
+    }
   } else if (event.key === "j") {
     main.scrollBy({ top: 140, behavior: "smooth" });
   } else if (event.key === "k") {

@@ -159,6 +159,20 @@ pub struct Chapter {
     /// Article `reviewId` when the book is a WeChat Official Account (`MP_WXS_*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_id: Option<String>,
+    /// Unix timestamp in seconds when the article was published (MP articles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_time: Option<i64>,
+    /// Optional original WeChat MP article URL (`https://mp.weixin.qq.com/s/...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MpArticlePage {
+    pub articles: Vec<Chapter>,
+    pub next_offset: usize,
+    pub has_more: bool,
+    pub source: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,7 +186,7 @@ pub struct InlinePart {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChapterBlock {
-    /// One of `"heading"`, `"subheading"`, `"quote"`, `"image"`, `"text"`.
+    /// One of `"heading"`, `"subheading"`, `"quote"`, `"code"`, `"divider"`, `"list-item"`, `"image"`, `"text"`.
     pub kind: String,
     pub text: String,
     /// Inline segments when a paragraph contains embedded footnotes.
@@ -304,7 +318,7 @@ pub struct Prefs {
     /// Report chapter reading progress back to WeChat Read cloud.
     #[serde(default = "default_true")]
     pub sync_progress: bool,
-    /// `"all"`, `"archive"`, or `"status"`.
+    /// `"all"`, `"books"`, `"mp"`, `"archive"`, or `"status"`.
     #[serde(default = "default_shelf_group")]
     pub shelf_group: String,
     /// `"recent"`, `"progress"`, or `"title"`.
@@ -370,7 +384,7 @@ impl Prefs {
         };
         self.paper = self.theme == "paper";
         self.shelf_group = match self.shelf_group.as_str() {
-            "all" | "archive" | "status" => self.shelf_group,
+            "all" | "books" | "mp" | "archive" | "status" => self.shelf_group,
             _ => default_shelf_group(),
         };
         self.shelf_sort = match self.shelf_sort.as_str() {
@@ -652,6 +666,74 @@ pub fn mp_cover_url(book_id: &str) -> Result<String, String> {
         "https://weread.qq.com/api/mp/cover?bookId={}",
         encode_uri_component(book_id)
     ))
+}
+
+/// Tier 1 paginated web API for Official Account (`MP_WXS_*`) articles.
+/// Note: `offset` counts broadcast groups (`reviews.len()`), not flattened sub-articles.
+pub fn mp_articles_url(book_id: &str, offset: usize) -> Result<String, String> {
+    if !valid_id(book_id) {
+        return Err("公众号编号无效".into());
+    }
+    Ok(format!(
+        "https://weread.qq.com/web/mp/articles?bookId={}&offset={offset}",
+        encode_uri_component(book_id)
+    ))
+}
+
+/// Tier 2 paginated mobile/client API for Official Account (`MP_WXS_*`) articles.
+/// Page 1 (`offset == 0`) uses `synckey=0` with no `offset` to match official client behavior
+/// and avoid `-2041` validation errors.
+pub fn mp_chapters_url(
+    book_id: &str,
+    offset: usize,
+    count: usize,
+    with_synckey: bool,
+) -> Result<String, String> {
+    if !valid_id(book_id) {
+        return Err("公众号编号无效".into());
+    }
+    let encoded = encode_uri_component(book_id);
+    let count = count.clamp(1, 30);
+    if offset == 0 {
+        Ok(format!(
+            "https://i.weread.qq.com/mp/chapters?bookId={encoded}&count={count}&synckey=0"
+        ))
+    } else if with_synckey {
+        Ok(format!(
+            "https://i.weread.qq.com/mp/chapters?bookId={encoded}&count={count}&offset={offset}&synckey=0"
+        ))
+    } else {
+        Ok(format!(
+            "https://i.weread.qq.com/mp/chapters?bookId={encoded}&count={count}&offset={offset}"
+        ))
+    }
+}
+
+/// Validates that an external article URL points strictly to WeChat's `mp.weixin.qq.com/s...`.
+pub fn validate_external_article_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else if trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    if url_host(&normalized).as_deref() != Some("mp.weixin.qq.com") {
+        return None;
+    }
+    if !normalized.starts_with("https://mp.weixin.qq.com/s") {
+        return None;
+    }
+    Some(normalized)
 }
 
 pub fn mp_content_url(review_id: &str) -> Result<String, String> {
@@ -1054,64 +1136,262 @@ pub fn parse_chapters(body: &str) -> Result<Vec<Chapter>, String> {
             level,
             idx,
             review_id: None,
+            publish_time: None,
+            doc_url: None,
         });
     }
     Ok(chapters)
 }
 
-/// Parses WeChat Read Official Account (`MP_WXS_*`) article metadata from `/api/mp/cover`
-/// or `/mp/chapters` style envelopes into reader `Chapter` entries carrying `reviewId`.
-pub fn parse_mp_cover(body: &str) -> Result<Vec<Chapter>, String> {
-    if let Some(msg) = risk_control_error(body) {
-        return Err(msg.to_string());
-    }
-    let value: Value = serde_json::from_str(body).map_err(|_| "公众号文章信息不是 JSON".to_string())?;
-    let mut collected: Vec<(String, String)> = Vec::new();
-    collect_mp_entries(&value, &mut collected);
+#[derive(Default)]
+struct RawMpEntry {
+    review_id: String,
+    title: String,
+    publish_time: Option<i64>,
+    doc_url: Option<String>,
+}
 
+fn normalize_unix_secs(raw: i64) -> Option<i64> {
+    if raw <= 0 {
+        None
+    } else if raw > 10_000_000_000 {
+        Some(raw / 1000)
+    } else {
+        Some(raw)
+    }
+}
+
+fn extract_mp_timestamp(node: &Value, fallback: Option<i64>) -> Option<i64> {
+    let mp_info = node.get("mpInfo");
+    for source in [Some(node), mp_info].into_iter().flatten() {
+        for key in [
+            "createTime",
+            "publishTime",
+            "updateTime",
+            "create_time",
+            "publish_time",
+        ] {
+            if let Some(ts) = source.get(key).and_then(Value::as_i64).and_then(normalize_unix_secs) {
+                return Some(ts);
+            }
+        }
+    }
+    fallback
+}
+
+fn extract_mp_doc_url(node: &Value) -> Option<String> {
+    let mp_info = node.get("mpInfo");
+    for source in [mp_info, Some(node)].into_iter().flatten() {
+        for key in ["doc_url", "docUrl", "articleUrl", "url"] {
+            if let Some(raw) = source.get(key).and_then(Value::as_str)
+                && let Some(valid) = validate_external_article_url(raw)
+            {
+                return Some(valid);
+            }
+        }
+        for key in ["originalId", "original_id"] {
+            if let Some(raw) = source.get(key).and_then(Value::as_str).map(str::trim)
+                && raw.len() == 22
+                && !raw.starts_with("WR")
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'~' | b'-' | b'_'))
+            {
+                let short = raw.replace('~', "_");
+                if let Some(valid) =
+                    validate_external_article_url(&format!("https://mp.weixin.qq.com/s/{short}"))
+                {
+                    return Some(valid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_mp_entry(node: &Value, fallback_time: Option<i64>) -> Option<RawMpEntry> {
+    let inner = node.get("review").unwrap_or(node);
+    let rid = inner
+        .get("reviewId")
+        .or_else(|| inner.get("review_id"))
+        .or_else(|| node.get("reviewId"))
+        .or_else(|| node.get("review_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let mp_info = inner.get("mpInfo").or_else(|| node.get("mpInfo"));
+    let title = mp_info
+        .and_then(|m| text_field(m, &["title", "name"]))
+        .or_else(|| text_field(inner, &["title", "articleTitle", "abstract"]))
+        .or_else(|| text_field(node, &["title", "articleTitle", "abstract"]))
+        .unwrap_or_default();
+    let publish_time = extract_mp_timestamp(inner, extract_mp_timestamp(node, fallback_time));
+    let doc_url = extract_mp_doc_url(inner).or_else(|| extract_mp_doc_url(node));
+    Some(RawMpEntry {
+        review_id: rid,
+        title,
+        publish_time,
+        doc_url,
+    })
+}
+
+fn entries_to_chapters(entries: Vec<RawMpEntry>) -> Vec<Chapter> {
     let mut seen = std::collections::BTreeSet::new();
     let mut chapters = Vec::new();
-    for (rid, title) in collected {
-        if !seen.insert(rid.clone()) {
+    for entry in entries {
+        if !seen.insert(entry.review_id.clone()) {
             continue;
         }
         let uid = (chapters.len() + 1) as u32;
         chapters.push(Chapter {
             uid,
-            title: if title.is_empty() {
+            title: if entry.title.is_empty() {
                 format!("公众号文章 #{uid}")
             } else {
-                title
+                entry.title
             },
             level: 1,
             idx: uid,
-            review_id: Some(rid),
+            review_id: Some(entry.review_id),
+            publish_time: entry.publish_time,
+            doc_url: entry.doc_url,
         });
     }
-    Ok(chapters)
+    chapters
 }
 
-fn collect_mp_entries(value: &Value, out: &mut Vec<(String, String)>) {
+/// Parses Tier 1 paginated response from `GET /web/mp/articles?bookId=...&offset=...`.
+/// Flattens every broadcast's `subReviews[]` and advances `next_offset` by the number of
+/// top-level broadcast groups (`reviews.len()`).
+pub fn parse_mp_web_articles(body: &str, offset: usize) -> Result<MpArticlePage, String> {
+    if let Some(msg) = risk_control_error(body) {
+        return Err(msg.to_string());
+    }
+    let value: Value =
+        serde_json::from_str(body).map_err(|_| "公众号文章列表不是 JSON".to_string())?;
+    let reviews = value.get("reviews").and_then(Value::as_array);
+    let Some(reviews) = reviews else {
+        if let Some(code) = value
+            .get("errcode")
+            .or_else(|| value.get("errCode"))
+            .and_then(Value::as_i64)
+            && code != 0
+        {
+            return Err(format!("公众号文章列表接口返回错误（{code}）"));
+        }
+        return Ok(MpArticlePage {
+            articles: Vec::new(),
+            next_offset: offset,
+            has_more: false,
+            source: "web-articles",
+        });
+    };
+
+    let group_count = reviews.len();
+    let mut entries = Vec::new();
+    for grp in reviews {
+        let grp_time = extract_mp_timestamp(grp, None);
+        let mut found_in_sub = false;
+        if let Some(subs) = grp.get("subReviews").and_then(Value::as_array) {
+            for sub in subs {
+                if let Some(entry) = extract_mp_entry(sub, grp_time) {
+                    entries.push(entry);
+                    found_in_sub = true;
+                }
+            }
+        }
+        if !found_in_sub && let Some(entry) = extract_mp_entry(grp, grp_time) {
+            entries.push(entry);
+        }
+    }
+
+    let articles = entries_to_chapters(entries);
+    let has_more_flag = value.get("hasMore").and_then(Value::as_i64);
+    let has_more = group_count > 0 && has_more_flag != Some(0);
+
+    Ok(MpArticlePage {
+        articles,
+        next_offset: offset.saturating_add(group_count),
+        has_more,
+        source: "web-articles",
+    })
+}
+
+/// Parses Tier 2 paginated response from `GET https://i.weread.qq.com/mp/chapters?...`.
+pub fn parse_mp_mobile_chapters(
+    body: &str,
+    offset: usize,
+    count: usize,
+) -> Result<MpArticlePage, String> {
+    if let Some(msg) = risk_control_error(body) {
+        return Err(msg.to_string());
+    }
+    let value: Value =
+        serde_json::from_str(body).map_err(|_| "公众号历史文章不是 JSON".to_string())?;
+    let data = value.get("data").and_then(Value::as_array);
+    let Some(data) = data else {
+        if let Some(code) = value
+            .get("errcode")
+            .or_else(|| value.get("errCode"))
+            .and_then(Value::as_i64)
+            && code != 0
+        {
+            return Err(format!("公众号历史文章接口返回错误（{code}）"));
+        }
+        return Ok(MpArticlePage {
+            articles: Vec::new(),
+            next_offset: offset,
+            has_more: false,
+            source: "mobile-chapters",
+        });
+    };
+
+    let raw_count = data.len();
+    let mut entries = Vec::new();
+    for item in data {
+        if let Some(entry) = extract_mp_entry(item, None) {
+            entries.push(entry);
+        }
+    }
+    let articles = entries_to_chapters(entries);
+    let has_more = match value.get("hasMore").and_then(Value::as_i64) {
+        Some(0) => false,
+        Some(_) => raw_count > 0,
+        None => raw_count >= count.saturating_sub(5).max(1),
+    };
+
+    Ok(MpArticlePage {
+        articles,
+        next_offset: offset.saturating_add(raw_count),
+        has_more,
+        source: "mobile-chapters",
+    })
+}
+
+/// Parses WeChat Read Official Account (`MP_WXS_*`) article metadata from `/api/mp/cover`
+/// or nested envelopes into reader `Chapter` entries carrying `reviewId`.
+pub fn parse_mp_cover(body: &str) -> Result<Vec<Chapter>, String> {
+    if let Some(msg) = risk_control_error(body) {
+        return Err(msg.to_string());
+    }
+    let value: Value = serde_json::from_str(body).map_err(|_| "公众号文章信息不是 JSON".to_string())?;
+    let mut collected: Vec<RawMpEntry> = Vec::new();
+    collect_mp_entries(&value, None, &mut collected);
+    Ok(entries_to_chapters(collected))
+}
+
+fn collect_mp_entries(value: &Value, fallback_time: Option<i64>, out: &mut Vec<RawMpEntry>) {
     match value {
         Value::Array(items) => {
             for item in items {
-                collect_mp_entries(item, out);
+                collect_mp_entries(item, fallback_time, out);
             }
         }
         Value::Object(map) => {
-            let rid = map
-                .get("reviewId")
-                .or_else(|| map.get("review_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let mp_info = map.get("mpInfo");
-            let title = mp_info
-                .and_then(|m| text_field(m, &["title", "name"]))
-                .or_else(|| text_field(value, &["title", "articleTitle", "abstract"]));
-            if let Some(rid) = rid {
-                out.push((rid, title.unwrap_or_default()));
+            let local_time = extract_mp_timestamp(value, fallback_time);
+            if let Some(entry) = extract_mp_entry(value, local_time) {
+                out.push(entry);
             }
             for key in [
                 "data",
@@ -1125,7 +1405,7 @@ fn collect_mp_entries(value: &Value, out: &mut Vec<(String, String)>) {
                 "mpInfo",
             ] {
                 if let Some(child) = map.get(key) {
-                    collect_mp_entries(child, out);
+                    collect_mp_entries(child, local_time, out);
                 }
             }
         }
@@ -1699,6 +1979,41 @@ pub fn chapter_markdown(book: &str, author: &str, chapter: &str, text: &ChapterT
                     }
                     out.push('\n');
                 }
+                "code" => {
+                    let fence = if block.text.contains("```") {
+                        "````"
+                    } else {
+                        "```"
+                    };
+                    out.push_str(fence);
+                    out.push('\n');
+                    out.push_str(&block.text);
+                    if !block.text.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(fence);
+                    out.push_str("\n\n");
+                }
+                "divider" => {
+                    out.push_str("---\n\n");
+                }
+                "list-item" => {
+                    out.push_str("- ");
+                    if !block.parts.is_empty() {
+                        for part in &block.parts {
+                            if part.kind == "footnote" {
+                                out.push_str("（注：");
+                                out.push_str(&part.text);
+                                out.push('）');
+                            } else {
+                                out.push_str(&part.text);
+                            }
+                        }
+                    } else {
+                        out.push_str(&block.text);
+                    }
+                    out.push_str("\n\n");
+                }
                 "image" => {
                     out.push('*');
                     out.push_str(&block.text);
@@ -2107,6 +2422,64 @@ fn extract_svg_images(svg_slice: &str, blocks: &mut Vec<ChapterBlock>) {
     }
 }
 
+fn is_tag_boundary(b: Option<&u8>) -> bool {
+    matches!(b, None | Some(b'>' | b'/' | b' ' | b'\n' | b'\r' | b'\t'))
+}
+
+/// Extracts preformatted code text from a `<pre>...</pre>` slice while preserving
+/// indentation and newlines, stripping inner markup tags and decoding HTML entities.
+fn extract_pre_code(pre_slice: &str) -> String {
+    let lower = pre_slice.to_ascii_lowercase();
+    let start = match lower.find('>') {
+        Some(n) => n + 1,
+        None => return String::new(),
+    };
+    let end = lower.rfind("</pre").unwrap_or(pre_slice.len());
+    if start >= end {
+        return String::new();
+    }
+    let inner = &pre_slice[start..end];
+    let inner_lower = &lower[start..end];
+    let bytes = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let tag_end = inner_lower[i..]
+                .find('>')
+                .map(|n| i + n + 1)
+                .unwrap_or(inner.len());
+            let tag = &inner_lower[i..tag_end];
+            if (tag.starts_with("<br")
+                || tag.starts_with("</p")
+                || tag.starts_with("</div")
+                || tag.starts_with("</li")
+                || tag.starts_with("</tr"))
+                && !out.ends_with('\n')
+            {
+                out.push('\n');
+            }
+            i = tag_end;
+            continue;
+        }
+        let next = inner[i..].find('<').map(|n| i + n).unwrap_or(inner.len());
+        push_decoded(&mut out, &inner[i..next]);
+        i = next;
+    }
+    let normalized = out.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let first = lines.iter().position(|l| !l.trim().is_empty());
+    let last = lines.iter().rposition(|l| !l.trim().is_empty());
+    match (first, last) {
+        (Some(f), Some(l)) if f <= l => lines[f..=l]
+            .iter()
+            .map(|line| line.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
     let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
@@ -2115,6 +2488,7 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
     let mut current_buf = String::new();
     let mut current_parts: Vec<InlinePart> = Vec::new();
     let mut in_blockquote = false;
+    let mut in_list_item = false;
 
     let mut i = 0;
     while i < bytes.len() {
@@ -2149,6 +2523,16 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
                 i = end;
                 continue;
             }
+            if rest.starts_with("<pre") && is_tag_boundary(rest.as_bytes().get(4)) {
+                let end = skip_block(&lower, i, "</pre>");
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
+                let code = extract_pre_code(&html[i..end]);
+                if !code.is_empty() {
+                    blocks.push(ChapterBlock::plain("code", code));
+                }
+                i = end;
+                continue;
+            }
 
             let end = lower[i..]
                 .find('>')
@@ -2156,6 +2540,16 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
                 .unwrap_or(html.len());
             let tag_lower = &lower[i..end];
             let tag_raw = &html[i..end];
+
+            let base_kind = |bq: bool, li: bool| {
+                if bq {
+                    "quote"
+                } else if li {
+                    "list-item"
+                } else {
+                    "text"
+                }
+            };
 
             if tag_lower.starts_with("<h1") || tag_lower.starts_with("<h2") {
                 flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
@@ -2169,7 +2563,7 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
                 current_kind = "subheading";
             } else if tag_lower.starts_with("</h") {
                 flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
-                current_kind = if in_blockquote { "quote" } else { "text" };
+                current_kind = base_kind(in_blockquote, in_list_item);
             } else if tag_lower.starts_with("<blockquote") {
                 flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
                 in_blockquote = true;
@@ -2177,7 +2571,21 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
             } else if tag_lower.starts_with("</blockquote") {
                 flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
                 in_blockquote = false;
-                current_kind = "text";
+                current_kind = base_kind(false, in_list_item);
+            } else if tag_lower.starts_with("<hr") && is_tag_boundary(tag_lower.as_bytes().get(3)) {
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
+                if blocks.last().map(|b| b.kind.as_str()) != Some("divider") {
+                    blocks.push(ChapterBlock::plain("divider", "---"));
+                }
+                current_kind = base_kind(in_blockquote, in_list_item);
+            } else if tag_lower.starts_with("<li") && is_tag_boundary(tag_lower.as_bytes().get(3)) {
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
+                in_list_item = true;
+                current_kind = base_kind(in_blockquote, true);
+            } else if tag_lower.starts_with("</li") {
+                flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
+                in_list_item = false;
+                current_kind = base_kind(in_blockquote, false);
             } else if tag_lower.starts_with("<img") {
                 if is_footnote_img(tag_raw) {
                     let note = extract_html_attr(tag_raw, "data-wr-footernote", 2000)
@@ -2233,17 +2641,13 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
                 || tag_lower.starts_with("</p")
                 || tag_lower.starts_with("<div")
                 || tag_lower.starts_with("</div")
-                || tag_lower.starts_with("<li")
-                || tag_lower.starts_with("</li")
                 || tag_lower.starts_with("<tr")
                 || tag_lower.starts_with("</tr")
-                || tag_lower.starts_with("<pre")
-                || tag_lower.starts_with("</pre")
                 || tag_lower.starts_with("<section")
                 || tag_lower.starts_with("</section")
             {
                 flush_paragraph(&mut blocks, &mut current_parts, &mut current_buf, current_kind);
-                current_kind = if in_blockquote { "quote" } else { "text" };
+                current_kind = base_kind(in_blockquote, in_list_item);
             }
 
             i = end;
@@ -2603,6 +3007,8 @@ mod tests {
             level: 1,
             idx: 3,
             review_id: None,
+            publish_time: None,
+            doc_url: None,
         }];
         let bm = r#"{"updated":[{"chapterUid":3,"markText":"划线句子","range":"100-120","createTime":10}]}"#;
         let rv = r#"{"reviews":[{"review":{"type":1,"chapterUid":3,"abstract":"原句","content":"我的想法","range":"200-220","createTime":20}}]}"#;
@@ -2676,5 +3082,98 @@ mod tests {
         assert_eq!(parsed.paragraphs[0], "公众号正文第一段。");
         assert!(!parsed.paragraphs.iter().any(|p| p.contains("导航") || p.contains("页脚")));
         assert!(parsed.blocks.iter().any(|b| b.kind == "image" && b.src.as_deref() == Some("https://mmbiz.qpic.cn/img/1.png")));
+    }
+
+    #[test]
+    fn mp_paginated_web_and_mobile_parsers_and_url_validators() {
+        assert_eq!(
+            mp_articles_url("MP_WXS_123", 10).unwrap(),
+            "https://weread.qq.com/web/mp/articles?bookId=MP_WXS_123&offset=10"
+        );
+        assert_eq!(
+            mp_chapters_url("MP_WXS_123", 0, 30, false).unwrap(),
+            "https://i.weread.qq.com/mp/chapters?bookId=MP_WXS_123&count=30&synckey=0"
+        );
+        assert_eq!(
+            mp_chapters_url("MP_WXS_123", 30, 30, false).unwrap(),
+            "https://i.weread.qq.com/mp/chapters?bookId=MP_WXS_123&count=30&offset=30"
+        );
+        assert_eq!(
+            mp_chapters_url("MP_WXS_123", 30, 30, true).unwrap(),
+            "https://i.weread.qq.com/mp/chapters?bookId=MP_WXS_123&count=30&offset=30&synckey=0"
+        );
+
+        assert_eq!(
+            validate_external_article_url("http://mp.weixin.qq.com/s/abc_123").as_deref(),
+            Some("https://mp.weixin.qq.com/s/abc_123")
+        );
+        assert!(validate_external_article_url("https://evil.example/s/abc").is_none());
+        assert!(validate_external_article_url("https://mp.weixin.qq.com/other").is_none());
+
+        // Tier 1: one broadcast group with two subReviews -> 2 flattened articles, next_offset += 1
+        let web_body = r#"{
+            "reviews": [{
+                "createTime": 1735000000,
+                "subReviews": [
+                    {"review": {"reviewId": "r1", "mpInfo": {"title": "头条文章", "originalId": "aBcDeFgHiJkLmNoPqR~uVw"}}},
+                    {"review": {"reviewId": "r2", "mpInfo": {"title": "次条文章", "originalId": "WR00000000000000000000"}}}
+                ]
+            }]
+        }"#;
+        let page = parse_mp_web_articles(web_body, 5).unwrap();
+        assert_eq!(page.articles.len(), 2);
+        assert_eq!(page.next_offset, 6);
+        assert!(page.has_more);
+        assert_eq!(page.articles[0].publish_time, Some(1_735_000_000));
+        assert_eq!(
+            page.articles[0].doc_url.as_deref(),
+            Some("https://mp.weixin.qq.com/s/aBcDeFgHiJkLmNoPqR_uVw")
+        );
+        assert_eq!(page.articles[1].doc_url, None);
+
+        // Tier 2: i.weread.qq.com/mp/chapters
+        let mobile_body = r#"{
+            "hasMore": 0,
+            "data": [
+                {"reviewId": "m1", "createTime": 1735000100, "mpInfo": {"title": "历史文章一", "doc_url": "https://mp.weixin.qq.com/s?__biz=MzA="}}
+            ]
+        }"#;
+        let mpage = parse_mp_mobile_chapters(mobile_body, 30, 30).unwrap();
+        assert_eq!(mpage.articles.len(), 1);
+        assert_eq!(mpage.next_offset, 31);
+        assert!(!mpage.has_more);
+        assert_eq!(
+            mpage.articles[0].doc_url.as_deref(),
+            Some("https://mp.weixin.qq.com/s?__biz=MzA=")
+        );
+    }
+
+    #[test]
+    fn rich_html_blocks_code_divider_list_and_markdown_export() {
+        let html = r#"
+            <h2>概览</h2>
+            <ul><li>第一项</li><li><p>第二项</p></li></ul>
+            <hr/><hr>
+            <pre><code>fn main() {
+    println!("&lt;hello&gt;");
+}</code></pre>
+        "#;
+        let parsed = parse_chapter_body(html).unwrap();
+        let kinds: Vec<&str> = parsed.blocks.iter().map(|b| b.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["heading", "list-item", "list-item", "divider", "code"]);
+        let code_block = &parsed.blocks[4];
+        assert!(code_block.text.contains("    println!(\"<hello>\");"));
+
+        let md = chapter_markdown("技术书", "作者", "第一章", &parsed);
+        assert!(md.contains("- 第一项"));
+        assert!(md.contains("---\n\n"));
+        assert!(md.contains("```\nfn main() {\n    println!(\"<hello>\");\n}\n```"));
+
+        let prefs = Prefs {
+            shelf_group: "mp".into(),
+            ..Prefs::default()
+        }
+        .clamped();
+        assert_eq!(prefs.shelf_group, "mp");
     }
 }

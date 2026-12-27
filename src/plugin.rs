@@ -13,22 +13,24 @@ use openidea_plugin::{
     ContentTab, Error, HttpRequest, Invocation, NotificationLevel, Plugin, StatusItem, host,
     register_plugin,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::client::{
-    Chapter, ChapterText, LOGIN_POLL_MS, LoginUpdate, Prefs, READ_TIMEOUT_MS, Session, USER_AGENT,
-    absorb_cookies, anonymous_headers, auth_headers, book_info_url, book_progress_url,
-    bookmark_list_urls, category_page_url, chapter_list_body, chapter_list_urls, chapter_markdown,
-    chapter_shard_body, chapter_shard_url, chapter_thoughts_url, confirm_url, extract_cookies,
-    image_mime_type, is_mp_book, is_renewal_dead, is_weread_cookie_host, legacy_chapter_urls,
-    login_info_url, login_uid_url, mp_content_url, mp_cover_url, normalize_image_url,
-    notes_markdown, parse_book_info, parse_book_progress, parse_category_books, parse_chapter_body,
-    parse_chapter_thoughts, parse_chapters, parse_login_info, parse_login_uid,
-    parse_mp_article_html, parse_mp_cover, parse_notes, parse_plain_chapter, parse_search_results,
-    parse_shelf, parse_user_name, reader_url, renewal_body, renewal_succeeded, renewal_url,
-    report_progress_body, report_progress_url, review_list_urls, risk_control_error,
-    search_books_url, shelf_add_body, shelf_add_url, shelf_urls, site_url, unauthorized, url_host,
-    user_info_urls, valid_id,
+    Chapter, ChapterText, LOGIN_POLL_MS, LoginUpdate, MpArticlePage, Prefs, READ_TIMEOUT_MS,
+    Session, USER_AGENT, absorb_cookies, anonymous_headers, auth_headers, book_info_url,
+    book_progress_url, bookmark_list_urls, category_page_url, chapter_list_body, chapter_list_urls,
+    chapter_markdown, chapter_shard_body, chapter_shard_url, chapter_thoughts_url, confirm_url,
+    extract_cookies, image_mime_type, is_mp_book, is_renewal_dead, is_weread_cookie_host,
+    legacy_chapter_urls, login_info_url, login_uid_url, mp_articles_url, mp_chapters_url,
+    mp_content_url, mp_cover_url, normalize_image_url, notes_markdown, parse_book_info,
+    parse_book_progress, parse_category_books, parse_chapter_body, parse_chapter_thoughts,
+    parse_chapters, parse_login_info, parse_login_uid, parse_mp_article_html, parse_mp_cover,
+    parse_mp_mobile_chapters, parse_mp_web_articles, parse_notes, parse_plain_chapter,
+    parse_search_results, parse_shelf, parse_user_name, reader_url, renewal_body,
+    renewal_succeeded, renewal_url, report_progress_body, report_progress_url, review_list_urls,
+    risk_control_error, search_books_url, shelf_add_body, shelf_add_url, shelf_urls, site_url,
+    unauthorized, url_host, user_info_urls, valid_id, validate_external_article_url,
 };
 use crate::crypto::{base64_encode, decode_shard, verify_shard};
 use crate::qr;
@@ -43,15 +45,29 @@ const SCROLL_PREFIX: &str = "scroll.";
 const CLOUD_PREFIX: &str = "cloud.";
 const READING_KEY: &str = "reading";
 const CACHE_CHAPTER_PREFIX: &str = "cache.ch2.";
+const CACHE_MP_CHAPTER_PREFIX: &str = "cache.mp.ch.";
+const CACHE_MP_META_PREFIX: &str = "cache.mp.meta.";
 const CACHE_INDEX_KEY: &str = "cache.index";
 const CACHE_TOC_PREFIX: &str = "cache.toc.";
 const CACHE_FORMAT_PREFIX: &str = "cache.fmt.";
 const MAX_CACHED_CHAPTERS: usize = 40;
+const MP_PAGE_SIZE: usize = 30;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const SINGLE_MSG_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 /// Exact multiple of 3 bytes so every Base64 chunk decodes independently without mid-stream padding.
 const IMAGE_RAW_CHUNK_BYTES: usize = 1_536 * 1024;
 const IMAGE_TIMEOUT_MS: u32 = 20_000;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MpMeta {
+    source: String,
+    next_offset: usize,
+    has_more: bool,
+    degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
+}
 
 #[derive(Default)]
 pub struct Weread;
@@ -222,6 +238,7 @@ fn dispatch(text: &str) -> Result<Value, String> {
             request.get("bookId").and_then(Value::as_str).unwrap_or(""),
             request.get("force").and_then(Value::as_bool).unwrap_or(false),
         ),
+        "mp-more" => mp_more(&request),
         "chapter" => chapter(&request),
         "prefetch-chapter" => prefetch_chapter(&request),
         "fetch-image" => fetch_image(
@@ -246,7 +263,10 @@ fn dispatch(text: &str) -> Result<Value, String> {
                 .unwrap_or("rising"),
         ),
         "add-shelf" => add_shelf(request.get("bookId").and_then(Value::as_str).unwrap_or("")),
-        "open-external" => open_external(request.get("bookId").and_then(Value::as_str)),
+        "open-external" => open_external(
+            request.get("bookId").and_then(Value::as_str),
+            request.get("articleUrl").and_then(Value::as_str),
+        ),
         "read-in-editor" => read_in_editor(&request),
         "save-prefs" => save_prefs(&request),
         "clear-cache" => clear_cache(),
@@ -486,18 +506,48 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
     let mut session = require_session()?;
     let is_mp = is_mp_book(book_id);
     let cached_toc = load_cached_toc(book_id);
+    let mut mp_meta: Option<MpMeta> = None;
 
-    let fetch_toc = |session: &mut Session| {
-        if is_mp {
-            fetch_mp_chapters(session, book_id)
+    let (chapters, from_cache) = if is_mp {
+        let cached_meta = load_cached_mp_meta(book_id);
+        if !force
+            && let Some(list) = cached_toc.clone()
+            && let Some(meta) = cached_meta.clone()
+            && !meta.degraded
+        {
+            mp_meta = Some(meta);
+            (list, true)
         } else {
-            fetch_chapters_online(session, book_id)
+            match fetch_mp_first_page(&mut session, book_id) {
+                Ok((fresh, meta)) if !fresh.is_empty() => {
+                    save_cached_toc(book_id, &fresh);
+                    save_cached_mp_meta(book_id, &meta);
+                    mp_meta = Some(meta);
+                    (fresh, false)
+                }
+                Ok(_) => {
+                    if let Some(list) = cached_toc {
+                        mp_meta = cached_meta;
+                        (list, true)
+                    } else {
+                        return Err("该公众号暂未获取到可读文章，请点击「浏览器」打开查看".into());
+                    }
+                }
+                Err(err) => {
+                    if !err.contains("登录已失效")
+                        && let Some(list) = cached_toc
+                    {
+                        mp_meta = cached_meta;
+                        (list, true)
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         }
-    };
-
-    let (chapters, from_cache) = if !force && let Some(list) = cached_toc.clone() {
+    } else if !force && let Some(list) = cached_toc.clone() {
         // Still try refreshing from network, falling back to cache on transient error.
-        match fetch_toc(&mut session) {
+        match fetch_chapters_online(&mut session, book_id) {
             Ok(fresh) if !fresh.is_empty() => {
                 save_cached_toc(book_id, &fresh);
                 (fresh, false)
@@ -507,7 +557,7 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
             Err(_) => (list, true),
         }
     } else {
-        match fetch_toc(&mut session) {
+        match fetch_chapters_online(&mut session, book_id) {
             Ok(fresh) if !fresh.is_empty() => {
                 save_cached_toc(book_id, &fresh);
                 (fresh, false)
@@ -516,11 +566,7 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
                 if let Some(list) = cached_toc {
                     (list, true)
                 } else {
-                    return Err(if is_mp {
-                        "该公众号暂未获取到可读文章，请点击「浏览器」打开查看".into()
-                    } else {
-                        "这本书没有可读的章节目录".into()
-                    });
+                    return Err("这本书没有可读的章节目录".into());
                 }
             }
             Err(err) => {
@@ -550,11 +596,15 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
             .filter(|uid| chapters.iter().any(|ch| ch.uid == *uid))
     };
 
-    let local_uid = host::storage::get(&format!("{PROGRESS_PREFIX}{book_id}"))
-        .ok()
-        .flatten()
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|uid| chapters.iter().any(|ch| ch.uid == *uid));
+    let local_uid = if is_mp && force {
+        None
+    } else {
+        host::storage::get(&format!("{PROGRESS_PREFIX}{book_id}"))
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|uid| chapters.iter().any(|ch| ch.uid == *uid))
+    };
 
     let resume = local_uid
         .or(cloud_uid)
@@ -562,6 +612,7 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
         .unwrap_or(0);
     let scroll_ratio = load_scroll_ratio(book_id, resume);
 
+    let meta = mp_meta.unwrap_or_default();
     Ok(json!({
         "type": "book",
         "bookId": book_id,
@@ -571,10 +622,309 @@ fn book(book_id: &str, force: bool) -> Result<Value, String> {
         "cloudChapterUid": cloud_uid,
         "scrollRatio": scroll_ratio,
         "fromCache": from_cache,
+        "mpHasMore": is_mp && meta.has_more,
+        "mpNextOffset": meta.next_offset,
+        "mpSource": if is_mp && !meta.source.is_empty() { Value::String(meta.source) } else { Value::Null },
+        "mpDegraded": is_mp && meta.degraded,
+        "mpNotice": if is_mp { meta.notice } else { None },
     }))
 }
 
-fn fetch_mp_chapters(session: &mut Session, book_id: &str) -> Result<Vec<Chapter>, String> {
+fn mp_more(request: &Value) -> Result<Value, String> {
+    let book_id = request.get("bookId").and_then(Value::as_str).unwrap_or("");
+    if !valid_id(book_id) || !is_mp_book(book_id) {
+        return Err("公众号编号无效".into());
+    }
+    let mut session = require_session()?;
+    let mut chapters = load_cached_toc(book_id).unwrap_or_default();
+    let mut meta = load_cached_mp_meta(book_id).unwrap_or_else(|| MpMeta {
+        source: request
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("web-articles")
+            .to_string(),
+        next_offset: request
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(chapters.len() as u64) as usize,
+        has_more: true,
+        degraded: false,
+        notice: None,
+    });
+
+    if !meta.has_more || meta.degraded || meta.source == "cover-only" {
+        return Ok(json!({
+            "type": "mp-more",
+            "bookId": book_id,
+            "chapters": chapters,
+            "addedCount": 0,
+            "mpHasMore": false,
+            "mpNextOffset": meta.next_offset,
+            "mpSource": meta.source,
+            "mpDegraded": meta.degraded,
+            "mpNotice": meta.notice,
+        }));
+    }
+
+    let page = fetch_mp_next_page(&mut session, book_id, &meta.source, meta.next_offset)?;
+    let mut seen: std::collections::BTreeSet<String> = chapters
+        .iter()
+        .filter_map(|c| c.review_id.clone())
+        .collect();
+    let mut next_uid = chapters.iter().map(|c| c.uid).max().unwrap_or(0);
+    let mut added_count = 0usize;
+    for mut article in page.articles {
+        if let Some(rid) = article.review_id.as_ref()
+            && !seen.insert(rid.clone())
+        {
+            continue;
+        }
+        next_uid += 1;
+        article.uid = next_uid;
+        article.idx = next_uid;
+        chapters.push(article);
+        added_count += 1;
+    }
+
+    let advanced = page.next_offset > meta.next_offset;
+    meta.next_offset = page.next_offset;
+    meta.has_more = page.has_more && advanced;
+    meta.source = page.source.to_string();
+    save_cached_toc(book_id, &chapters);
+    save_cached_mp_meta(book_id, &meta);
+
+    Ok(json!({
+        "type": "mp-more",
+        "bookId": book_id,
+        "chapters": chapters,
+        "addedCount": added_count,
+        "mpHasMore": meta.has_more,
+        "mpNextOffset": meta.next_offset,
+        "mpSource": meta.source,
+        "mpDegraded": meta.degraded,
+        "mpNotice": meta.notice,
+    }))
+}
+
+enum MpTierOutcome {
+    Page(MpArticlePage),
+    Empty,
+    RiskControl(String),
+    SessionExpired,
+    Failed(String),
+}
+
+fn fetch_mp_first_page(
+    session: &mut Session,
+    book_id: &str,
+) -> Result<(Vec<Chapter>, MpMeta), String> {
+    let mut last_notice: Option<String> = None;
+
+    // Tier 1: /web/mp/articles?bookId=...&offset=0 (rich broadcast list + publish time + doc_url)
+    match try_mp_web_articles(session, book_id, 0) {
+        MpTierOutcome::Page(page) if !page.articles.is_empty() => {
+            let meta = MpMeta {
+                source: page.source.to_string(),
+                next_offset: page.next_offset,
+                has_more: page.has_more,
+                degraded: false,
+                notice: None,
+            };
+            return Ok((page.articles, meta));
+        }
+        MpTierOutcome::SessionExpired => {
+            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+        }
+        MpTierOutcome::RiskControl(msg) => {
+            last_notice = Some(msg);
+        }
+        MpTierOutcome::Page(_) | MpTierOutcome::Empty | MpTierOutcome::Failed(_) => {}
+    }
+
+    // Tier 2: i.weread.qq.com/mp/chapters?bookId=...&count=30&synckey=0
+    match try_mp_mobile_chapters(session, book_id, 0) {
+        MpTierOutcome::Page(page) if !page.articles.is_empty() => {
+            let meta = MpMeta {
+                source: page.source.to_string(),
+                next_offset: page.next_offset,
+                has_more: page.has_more,
+                degraded: false,
+                notice: None,
+            };
+            return Ok((page.articles, meta));
+        }
+        MpTierOutcome::SessionExpired => {
+            return Err("登录已失效，请重新扫码或导入 Cookie".into());
+        }
+        MpTierOutcome::RiskControl(msg) => {
+            last_notice = Some(msg);
+        }
+        MpTierOutcome::Page(_) | MpTierOutcome::Empty | MpTierOutcome::Failed(_) => {}
+    }
+
+    // Tier 3: /api/mp/cover?bookId=... (resilient latest-article fallback)
+    match try_mp_cover_fallback(session, book_id) {
+        Ok(chapters) => {
+            let notice = last_notice.unwrap_or_else(|| {
+                "历史文章分页接口暂时受限，当前展示最新一篇；可点击「浏览器」查看全部历史文章"
+                    .into()
+            });
+            let meta = MpMeta {
+                source: "cover-only".into(),
+                next_offset: 0,
+                has_more: false,
+                degraded: true,
+                notice: Some(notice),
+            };
+            Ok((chapters, meta))
+        }
+        Err(err) => {
+            if err.contains("登录已失效") {
+                Err(err)
+            } else {
+                Err(last_notice.unwrap_or(err))
+            }
+        }
+    }
+}
+
+fn fetch_mp_next_page(
+    session: &mut Session,
+    book_id: &str,
+    source: &str,
+    offset: usize,
+) -> Result<MpArticlePage, String> {
+    let outcome = match source {
+        "mobile-chapters" => try_mp_mobile_chapters(session, book_id, offset),
+        _ => try_mp_web_articles(session, book_id, offset),
+    };
+    match outcome {
+        MpTierOutcome::Page(page) => Ok(page),
+        MpTierOutcome::Empty => Ok(MpArticlePage {
+            articles: Vec::new(),
+            next_offset: offset,
+            has_more: false,
+            source: if source == "mobile-chapters" {
+                "mobile-chapters"
+            } else {
+                "web-articles"
+            },
+        }),
+        MpTierOutcome::SessionExpired => Err("登录已失效，请重新扫码或导入 Cookie".into()),
+        MpTierOutcome::RiskControl(msg) => Err(msg),
+        MpTierOutcome::Failed(err) => Err(err),
+    }
+}
+
+fn try_mp_web_articles(session: &mut Session, book_id: &str, offset: usize) -> MpTierOutcome {
+    let url = match mp_articles_url(book_id, offset) {
+        Ok(u) => u,
+        Err(e) => return MpTierOutcome::Failed(e),
+    };
+    let referer = reader_url(book_id).ok();
+    let mut renewed = false;
+    loop {
+        let (status, text, headers) = match fetch_raw_with_referer(
+            &url,
+            Some(session),
+            None,
+            referer.as_deref(),
+            READ_TIMEOUT_MS,
+        ) {
+            Ok(resp) => resp,
+            Err(err) => return MpTierOutcome::Failed(err),
+        };
+        absorb_cookies(session, &headers);
+        let _ = save_session(session);
+        if let Some(msg) = risk_control_error(&text) {
+            return MpTierOutcome::RiskControl(msg.into());
+        }
+        if unauthorized(status, &text) {
+            if !renewed && try_renew_session(session) {
+                renewed = true;
+                continue;
+            }
+            if confirm_session_expired(session) {
+                return MpTierOutcome::SessionExpired;
+            }
+            return MpTierOutcome::Failed("公众号文章列表接口拒绝访问".into());
+        }
+        if status >= 400 {
+            return MpTierOutcome::Failed(format!("公众号文章列表拉取失败（HTTP {status}）"));
+        }
+        return match parse_mp_web_articles(&text, offset) {
+            Ok(page) if page.articles.is_empty() && offset == 0 => MpTierOutcome::Empty,
+            Ok(page) => MpTierOutcome::Page(page),
+            Err(err) => MpTierOutcome::Failed(err),
+        };
+    }
+}
+
+fn try_mp_mobile_chapters(session: &mut Session, book_id: &str, offset: usize) -> MpTierOutcome {
+    let referer = reader_url(book_id).ok();
+    let attempts: &[bool] = if offset == 0 {
+        &[false]
+    } else {
+        // Retry once with `&synckey=0` if bare `offset` hits WeChat Read `-2041` validation.
+        &[false, true]
+    };
+    let mut last_outcome = MpTierOutcome::Empty;
+    for &with_synckey in attempts {
+        let url = match mp_chapters_url(book_id, offset, MP_PAGE_SIZE, with_synckey) {
+            Ok(u) => u,
+            Err(e) => return MpTierOutcome::Failed(e),
+        };
+        let mut renewed = false;
+        loop {
+            let (status, text, headers) = match fetch_raw_with_referer(
+                &url,
+                Some(session),
+                None,
+                referer.as_deref(),
+                READ_TIMEOUT_MS,
+            ) {
+                Ok(resp) => resp,
+                Err(err) => return MpTierOutcome::Failed(err),
+            };
+            absorb_cookies(session, &headers);
+            let _ = save_session(session);
+            if let Some(msg) = risk_control_error(&text) {
+                if offset > 0 && !with_synckey && text.contains("-2041") {
+                    last_outcome = MpTierOutcome::RiskControl(msg.into());
+                    break;
+                }
+                return MpTierOutcome::RiskControl(msg.into());
+            }
+            if unauthorized(status, &text) {
+                if !renewed && try_renew_session(session) {
+                    renewed = true;
+                    continue;
+                }
+                if confirm_session_expired(session) {
+                    return MpTierOutcome::SessionExpired;
+                }
+                return MpTierOutcome::Failed("公众号历史文章接口拒绝访问".into());
+            }
+            if status >= 400 {
+                if offset > 0 && !with_synckey && status == 499 {
+                    last_outcome = MpTierOutcome::Failed(format!(
+                        "公众号历史文章拉取失败（HTTP {status}）"
+                    ));
+                    break;
+                }
+                return MpTierOutcome::Failed(format!("公众号历史文章拉取失败（HTTP {status}）"));
+            }
+            return match parse_mp_mobile_chapters(&text, offset, MP_PAGE_SIZE) {
+                Ok(page) if page.articles.is_empty() && offset == 0 => MpTierOutcome::Empty,
+                Ok(page) => MpTierOutcome::Page(page),
+                Err(err) => MpTierOutcome::Failed(err),
+            };
+        }
+    }
+    last_outcome
+}
+
+fn try_mp_cover_fallback(session: &mut Session, book_id: &str) -> Result<Vec<Chapter>, String> {
     let url = mp_cover_url(book_id)?;
     let referer = reader_url(book_id).ok();
     let mut renewed = false;
@@ -1302,12 +1652,13 @@ fn read_mp_article_with(
     if !valid_id(book_id) || uid == 0 {
         return Err("公众号文章编号无效".into());
     }
-    if !force && let Some(cached) = load_cached_chapter(book_id, uid) {
-        return Ok((cached, true));
-    }
-    let Some(rid) = review_id.filter(|s| !s.trim().is_empty()) else {
+    let Some(rid) = review_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err("未找到该公众号文章的编号，请点击「浏览器」打开查看".into());
     };
+    let cache_key = format!("{CACHE_MP_CHAPTER_PREFIX}{book_id}.{rid}");
+    if !force && let Some(cached) = load_cached_chapter_by_key(&cache_key) {
+        return Ok((cached, true));
+    }
 
     let task = host::begin_task("微信读书: 加载公众号文章", false);
     task.report(0, Some(2), Some("正在拉取公众号正文…"));
@@ -1340,7 +1691,7 @@ fn read_mp_article_with(
         task.report(1, Some(2), Some("正在解析文章排版…"));
         let parsed = parse_mp_article_html(&body)?;
         if !parsed.paragraphs.is_empty() || !parsed.blocks.is_empty() {
-            save_cached_chapter(book_id, uid, &parsed);
+            save_cached_chapter_by_key(cache_key, &parsed);
             return Ok((parsed, false));
         }
         return Err("该公众号文章正文为空或需要验证，请点击「浏览器」打开查看".into());
@@ -1538,10 +1889,14 @@ fn fetch_legacy_chapter(
     Ok(None)
 }
 
-fn open_external(book_id: Option<&str>) -> Result<Value, String> {
-    let url = match book_id.filter(|id| !id.is_empty()) {
-        Some(id) => reader_url(id)?,
-        None => site_url().to_string(),
+fn open_external(book_id: Option<&str>, article_url: Option<&str>) -> Result<Value, String> {
+    let url = if let Some(raw) = article_url.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_external_article_url(raw).ok_or_else(|| "文章原文链接无效".to_string())?
+    } else {
+        match book_id.filter(|id| !id.is_empty()) {
+            Some(id) => reader_url(id)?,
+            None => site_url().to_string(),
+        }
     };
     host::open_url(&url).map_err(|err| err.to_string())?;
     Ok(json!({"type": "opened", "url": url}))
@@ -1670,17 +2025,23 @@ fn refresh_name(session: &mut Session) -> Result<bool, String> {
     Err(last_err.unwrap_or_else(|| "无法连接到微信读书".into()))
 }
 
-fn load_cached_chapter(book_id: &str, uid: u32) -> Option<ChapterText> {
-    let key = format!("{CACHE_CHAPTER_PREFIX}{book_id}.{uid}");
-    let raw = host::storage::get(&key).ok().flatten()?;
+fn load_cached_chapter_by_key(key: &str) -> Option<ChapterText> {
+    let raw = host::storage::get(key).ok().flatten()?;
     serde_json::from_str::<ChapterText>(&raw).ok()
 }
 
+fn load_cached_chapter(book_id: &str, uid: u32) -> Option<ChapterText> {
+    load_cached_chapter_by_key(&format!("{CACHE_CHAPTER_PREFIX}{book_id}.{uid}"))
+}
+
 fn save_cached_chapter(book_id: &str, uid: u32, text: &ChapterText) {
+    save_cached_chapter_by_key(format!("{CACHE_CHAPTER_PREFIX}{book_id}.{uid}"), text);
+}
+
+fn save_cached_chapter_by_key(key: String, text: &ChapterText) {
     if text.encrypted || text.paragraphs.is_empty() {
         return;
     }
-    let key = format!("{CACHE_CHAPTER_PREFIX}{book_id}.{uid}");
     let Ok(raw) = serde_json::to_string(text) else {
         return;
     };
@@ -1715,6 +2076,19 @@ fn load_cached_toc(book_id: &str) -> Option<Vec<Chapter>> {
 fn save_cached_toc(book_id: &str, chapters: &[Chapter]) {
     if let Ok(raw) = serde_json::to_string(chapters) {
         let _ = host::storage::set(&format!("{CACHE_TOC_PREFIX}{book_id}"), &raw);
+    }
+}
+
+fn load_cached_mp_meta(book_id: &str) -> Option<MpMeta> {
+    let raw = host::storage::get(&format!("{CACHE_MP_META_PREFIX}{book_id}"))
+        .ok()
+        .flatten()?;
+    serde_json::from_str::<MpMeta>(&raw).ok()
+}
+
+fn save_cached_mp_meta(book_id: &str, meta: &MpMeta) {
+    if let Ok(raw) = serde_json::to_string(meta) {
+        let _ = host::storage::set(&format!("{CACHE_MP_META_PREFIX}{book_id}"), &raw);
     }
 }
 
@@ -2359,12 +2733,35 @@ mod tests {
         )
         .unwrap();
         host.on_fetch(|request| {
-            let body = if request.url.contains("/api/mp/cover") {
+            let body = if request.url.contains("/web/mp/articles") && request.url.contains("offset=0") {
                 assert!(
-                    request.headers.iter().any(|(k, v)| k == "Referer" && v.contains("/web/mp/reader/")),
+                    request
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k == "Referer" && v.contains("/web/mp/reader/")),
                     "MP requests should send /web/mp/reader/ referer"
                 );
-                r#"{"reviewId":"MP_WXS_3593312790_99","title":"今日深度文章"}"#
+                r#"{
+                    "reviews": [{
+                        "createTime": 1735000000,
+                        "subReviews": [
+                            {"review": {"reviewId": "MP_WXS_3593312790_99", "mpInfo": {"title": "今日深度文章", "doc_url": "https://mp.weixin.qq.com/s/depth99"}}},
+                            {"review": {"reviewId": "MP_WXS_3593312790_98", "mpInfo": {"title": "次条快讯"}}}
+                        ]
+                    }]
+                }"#
+            } else if request.url.contains("/web/mp/articles") && request.url.contains("offset=1") {
+                // Include one duplicate reviewId to verify deduplication and one new article.
+                r#"{
+                    "hasMore": 0,
+                    "reviews": [{
+                        "createTime": 1734900000,
+                        "subReviews": [
+                            {"review": {"reviewId": "MP_WXS_3593312790_98", "mpInfo": {"title": "次条快讯"}}},
+                            {"review": {"reviewId": "MP_WXS_3593312790_97", "mpInfo": {"title": "昨日历史文章"}}}
+                        ]
+                    }]
+                }"#
             } else if request.url.contains("/web/mp/content") {
                 r#"<html><body><div id="js_content"><p>欢迎阅读公众号文章。</p></div></body></html>"#
             } else {
@@ -2385,11 +2782,28 @@ mod tests {
         );
         assert_eq!(book_reply["type"], "book", "{book_reply}");
         assert_eq!(book_reply["isMp"], true);
+        assert_eq!(book_reply["mpHasMore"], true);
+        assert_eq!(book_reply["mpNextOffset"], 1);
+        assert_eq!(book_reply["mpSource"], "web-articles");
+        assert_eq!(book_reply["chapters"].as_array().unwrap().len(), 2);
         assert_eq!(book_reply["chapters"][0]["title"], "今日深度文章");
         assert_eq!(
-            book_reply["chapters"][0]["reviewId"],
-            "MP_WXS_3593312790_99"
+            book_reply["chapters"][0]["docUrl"],
+            "https://mp.weixin.qq.com/s/depth99"
         );
+
+        let more_reply = message(
+            &mut plugin,
+            &host,
+            json!({"type": "mp-more", "bookId": "MP_WXS_3593312790"}),
+        );
+        assert_eq!(more_reply["type"], "mp-more", "{more_reply}");
+        assert_eq!(more_reply["addedCount"], 1);
+        assert_eq!(more_reply["mpHasMore"], false);
+        let all_chapters = more_reply["chapters"].as_array().unwrap();
+        assert_eq!(all_chapters.len(), 3);
+        assert_eq!(all_chapters[2]["title"], "昨日历史文章");
+        assert_eq!(all_chapters[2]["uid"], 3);
 
         let chapter_reply = message(
             &mut plugin,
@@ -2398,6 +2812,119 @@ mod tests {
         );
         assert_eq!(chapter_reply["type"], "chapter", "{chapter_reply}");
         assert_eq!(chapter_reply["paragraphs"][0], "欢迎阅读公众号文章。");
+
+        // Opening validated original WeChat article URL succeeds; arbitrary host is rejected.
+        let opened = message(
+            &mut plugin,
+            &host,
+            json!({"type": "open-external", "articleUrl": "https://mp.weixin.qq.com/s/depth99"}),
+        );
+        assert_eq!(opened["type"], "opened", "{opened}");
+        assert_eq!(opened["url"], "https://mp.weixin.qq.com/s/depth99");
+        let rejected = message(
+            &mut plugin,
+            &host,
+            json!({"type": "open-external", "articleUrl": "https://evil.example/s/depth99"}),
+        );
+        assert_eq!(rejected["type"], "error");
+        assert!(host::storage::get(SESSION_KEY).unwrap().is_some());
+    }
+
+    #[test]
+    fn mp_waterfall_falls_back_to_mobile_chapters_and_cover_degraded() {
+        let host = installed();
+        host::storage::set(
+            SESSION_KEY,
+            &json!({"vid":"7","skey":"secret-skey","name":"读者"}).to_string(),
+        )
+        .unwrap();
+
+        // Case A: Tier 1 fails -> Tier 2 i.weread.qq.com/mp/chapters succeeds -> page 2 retries with synckey=0 on -2041.
+        host.on_fetch(|request| {
+            if request.url.contains("/web/mp/articles") {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 404,
+                    headers: vec![],
+                    body: b"not found".to_vec(),
+                });
+            }
+            if request.url.contains("i.weread.qq.com/mp/chapters") {
+                if request.url.contains("offset=2") && !request.url.contains("synckey=0") {
+                    return Ok(openidea_plugin::HttpResponse {
+                        status: 499,
+                        headers: vec![],
+                        body: r#"{"errcode":-2041,"errmsg":"need synckey"}"#.as_bytes().to_vec(),
+                    });
+                }
+                if request.url.contains("offset=2") && request.url.contains("synckey=0") {
+                    return Ok(openidea_plugin::HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: r#"{"hasMore":0,"data":[{"reviewId":"m3","createTime":1734800000,"mpInfo":{"title":"第三篇"}}]}"#.as_bytes().to_vec(),
+                    });
+                }
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: r#"{"hasMore":1,"data":[{"reviewId":"m1","mpInfo":{"title":"第一篇"}},{"reviewId":"m2","mpInfo":{"title":"第二篇"}}]}"#.as_bytes().to_vec(),
+                });
+            }
+            panic!("unexpected url in Case A: {}", request.url);
+        });
+
+        let mut plugin = Weread;
+        let book_a = message(
+            &mut plugin,
+            &host,
+            json!({"type": "book", "bookId": "MP_WXS_1001"}),
+        );
+        assert_eq!(book_a["type"], "book", "{book_a}");
+        assert_eq!(book_a["mpSource"], "mobile-chapters");
+        assert_eq!(book_a["mpHasMore"], true);
+        assert_eq!(book_a["chapters"].as_array().unwrap().len(), 2);
+
+        let more_a = message(
+            &mut plugin,
+            &host,
+            json!({"type": "mp-more", "bookId": "MP_WXS_1001"}),
+        );
+        assert_eq!(more_a["type"], "mp-more", "{more_a}");
+        assert_eq!(more_a["addedCount"], 1);
+        assert_eq!(more_a["mpHasMore"], false);
+        assert_eq!(more_a["chapters"][2]["title"], "第三篇");
+
+        // Case B: Both Tier 1 and Tier 2 return -2041 -> Tier 3 /api/mp/cover succeeds in degraded mode.
+        host.on_fetch(|request| {
+            if request.url.contains("/web/mp/articles")
+                || request.url.contains("i.weread.qq.com/mp/chapters")
+            {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 499,
+                    headers: vec![],
+                    body: r#"{"errcode":-2041,"errmsg":"risk control"}"#.as_bytes().to_vec(),
+                });
+            }
+            if request.url.contains("/api/mp/cover") {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: r#"{"reviewId":"cov1","title":"最新一篇"}"#.as_bytes().to_vec(),
+                });
+            }
+            panic!("unexpected url in Case B: {}", request.url);
+        });
+
+        let book_b = message(
+            &mut plugin,
+            &host,
+            json!({"type": "book", "bookId": "MP_WXS_2002"}),
+        );
+        assert_eq!(book_b["type"], "book", "{book_b}");
+        assert_eq!(book_b["mpSource"], "cover-only");
+        assert_eq!(book_b["mpDegraded"], true);
+        assert_eq!(book_b["mpHasMore"], false);
+        assert!(book_b["mpNotice"].as_str().unwrap().contains("-2041"));
+        assert_eq!(book_b["chapters"][0]["title"], "最新一篇");
         assert!(host::storage::get(SESSION_KEY).unwrap().is_some());
     }
 
@@ -2417,7 +2944,10 @@ mod tests {
                     body: r#"{"name":"读者"}"#.as_bytes().to_vec(),
                 });
             }
-            if request.url.contains("/api/mp/cover") {
+            if request.url.contains("/web/mp/articles")
+                || request.url.contains("/mp/chapters")
+                || request.url.contains("/api/mp/cover")
+            {
                 return Ok(openidea_plugin::HttpResponse {
                     status: 499,
                     headers: vec![],

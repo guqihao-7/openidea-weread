@@ -1,11 +1,11 @@
 id = "guqihao.weread"
 name = "微信读书"
-version = "0.3.5"
-description = "在 OpenIDEA 侧边栏阅读微信读书：书架封面与云端分组、书城榜单搜书、章节正文与插图、行内注释、书友想法、云端进度双向同步与本地预缓存。"
+version = "0.4.0"
+description = "在 OpenIDEA 侧边栏阅读微信读书：书架封面与书籍/公众号筛选、书城榜单搜书、公众号分页历史文章、章节正文/代码块/插图/行内注释、书友想法、云端进度双向同步与本地预缓存。"
 authors = ["guqihao-7"]
 homepage = "https://github.com/guqihao-7/openidea-weread"
 license = "MIT"
-change-notes = "0.3.5 — 修复书架/书城封面和插图刷屏弹出大量「加载插图」后台任务的问题：默认静默加载图片（仅超大慢速章节插图超时时才启用后台任务预算），并为封面和章节插图接入可视区域懒加载与切页取消队列。"
+change-notes = "0.4.0 — 全面升级体验与公众号支持：接入三级分页瀑布流（/web/mp/articles → i.weread.qq.com/mp/chapters → /api/mp/cover 降级兜底），支持公众号历史文章按需翻页、发布日期显示、刷新列表与直达微信原文；阅读器实现零闪烁抽屉（展开目录/笔记/搜索不再重绘正文与插图）、代码块/分割线/列表富文本排版、实时进度百分比、悬浮返回顶部、书架书籍/公众号筛选与快捷键速查。"
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.19"

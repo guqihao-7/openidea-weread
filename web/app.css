@@ -554,9 +554,9 @@ main {
 
 /* Reader: single sleek sticky bar + live scroll line */
 .reader {
-  max-width: 42em;
+  max-width: min(740px, 100%);
   margin: 0 auto;
-  padding-bottom: 36px;
+  padding-bottom: 40px;
 }
 
 .reader-nav {
@@ -672,7 +672,7 @@ mark.hit.current {
 }
 
 .toc-list {
-  max-height: 300px;
+  max-height: 320px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -684,8 +684,31 @@ mark.hit.current {
   background: transparent;
   border: none;
   border-radius: 5px;
-  padding: 5px 8px;
+  padding: 6px 8px;
   font-size: 13px;
+}
+
+.toc-item-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.toc-item-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toc-date {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .toc-item:hover { background: var(--surface-hover); }
@@ -694,11 +717,34 @@ mark.hit.current {
   color: var(--accent);
   font-weight: 600;
 }
+.toc-item.current .toc-date { color: var(--accent); opacity: 0.85; }
 .toc-item[data-level="2"] { padding-left: 20px; }
 .toc-item[data-level="3"] { padding-left: 32px; }
 .toc-item[data-level="4"],
 .toc-item[data-level="5"],
 .toc-item[data-level="6"] { padding-left: 42px; }
+
+.mp-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-bg);
+  border: 1px solid var(--line-border);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.toc-more-btn {
+  width: 100%;
+  padding: 7px 10px;
+  margin-top: 2px;
+  font-size: 12px;
+}
 
 /* Notes & Thoughts */
 .notes-list {
@@ -785,6 +831,50 @@ body.indent .chapter-body p {
   color: var(--text-muted);
   font-size: calc(var(--read-size) * 0.94);
   line-height: var(--read-lh);
+}
+
+.chapter-body .chapter-code {
+  margin: 0.9em 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--line-border);
+  overflow-x: auto;
+  font-family: var(--openidea-font-mono, "JetBrains Mono", "SFMono-Regular", Consolas, monospace);
+  font-size: calc(var(--read-size) * 0.82);
+  line-height: 1.55;
+  text-indent: 0;
+  white-space: pre;
+  tab-size: 4;
+}
+
+.chapter-body .chapter-code code {
+  font-family: inherit;
+  font-size: inherit;
+}
+
+.chapter-body .chapter-divider {
+  border: none;
+  border-top: 1px solid var(--line-border);
+  margin: 1.4em auto;
+  width: 60%;
+}
+
+.chapter-body .chapter-li {
+  position: relative;
+  padding-left: 1.25em;
+  margin: 0 0 0.6em;
+  font-size: var(--read-size);
+  line-height: var(--read-lh);
+  text-indent: 0;
+  word-break: break-word;
+}
+
+.chapter-body .chapter-li::before {
+  content: "•";
+  position: absolute;
+  left: 0.25em;
+  color: var(--accent);
 }
 
 .chapter-body .img-placeholder {
@@ -919,7 +1009,7 @@ body.indent .chapter-body p {
 
 .lightbox-img {
   max-width: 96%;
-  max-height: 84vh;
+  max-height: 82vh;
   object-fit: contain;
   border-radius: 6px;
   cursor: zoom-in;
@@ -938,6 +1028,53 @@ body.indent .chapter-body p {
   font-size: 12px;
   max-width: 44em;
   text-align: center;
+}
+
+.lightbox-hint {
+  margin: 0;
+  color: rgba(229, 231, 235, 0.65);
+  font-size: 11px;
+  text-align: center;
+}
+
+.back-to-top {
+  position: fixed;
+  right: 16px;
+  bottom: 18px;
+  z-index: 12;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--line-border);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.86;
+}
+
+.back-to-top:hover {
+  opacity: 1;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.back-to-top[hidden] {
+  display: none;
+}
+
+.settings-shortcuts {
+  align-items: flex-start;
+}
+
+.shortcut-hint {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
 }
 
 .empty-card {
