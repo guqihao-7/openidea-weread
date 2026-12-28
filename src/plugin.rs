@@ -2738,8 +2738,8 @@ mod tests {
                     request
                         .headers
                         .iter()
-                        .any(|(k, v)| k == "Referer" && v.contains("/web/mp/reader/")),
-                    "MP requests should send /web/mp/reader/ referer"
+                        .any(|(k, v)| k == "Referer" && v == "https://weread.qq.com/web/shelf"),
+                    "MP requests should send valid weread.qq.com referer"
                 );
                 r#"{
                     "reviews": [{
@@ -2750,7 +2750,7 @@ mod tests {
                         ]
                     }]
                 }"#
-            } else if request.url.contains("/web/mp/articles") && request.url.contains("offset=1") {
+            } else if request.url.contains("/web/mp/articles") && request.url.contains("offset=20") {
                 // Include one duplicate reviewId to verify deduplication and one new article.
                 r#"{
                     "hasMore": 0,
@@ -2783,7 +2783,7 @@ mod tests {
         assert_eq!(book_reply["type"], "book", "{book_reply}");
         assert_eq!(book_reply["isMp"], true);
         assert_eq!(book_reply["mpHasMore"], true);
-        assert_eq!(book_reply["mpNextOffset"], 1);
+        assert_eq!(book_reply["mpNextOffset"], 20);
         assert_eq!(book_reply["mpSource"], "web-articles");
         assert_eq!(book_reply["chapters"].as_array().unwrap().len(), 2);
         assert_eq!(book_reply["chapters"][0]["title"], "今日深度文章");

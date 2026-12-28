@@ -753,14 +753,16 @@ pub fn mp_content_url(review_id: &str) -> Result<String, String> {
 }
 
 /// Real WeChat Read web reader URL using the hashed book slug.
+/// Official Accounts (`MP_WXS_*`) open the WeChat Read web shelf directly because
+/// cold navigation to `/web/mp/reader/<hash>` renders a blank SPA page.
 pub fn reader_url(book_id: &str) -> Result<String, String> {
     if !valid_id(book_id) {
         return Err("书目编号无效".into());
     }
-    let hash = calc_hash(book_id);
     if is_mp_book(book_id) {
-        Ok(format!("https://weread.qq.com/web/mp/reader/{hash}"))
+        Ok("https://weread.qq.com/web/shelf".into())
     } else {
+        let hash = calc_hash(book_id);
         Ok(format!("https://weread.qq.com/web/reader/{hash}"))
     }
 }
@@ -920,7 +922,9 @@ pub fn risk_control_error(body: &str) -> Option<&'static str> {
         .or_else(|| value.get("errCode"))
         .and_then(Value::as_i64)?;
     match code {
-        -2041 => Some("微信读书触发安全验证（-2041），请点击「浏览器」打开微信读书完成验证后再试"),
+        -2041 => Some(
+            "微信读书限制了当前账号的公众号接口访问（-2041，登录态仍有效）：请在手机微信读书 App 打开任意公众号阅读一篇文章（或在浏览器书架打开完成验证），等待片刻后再试，无需重新扫码",
+        ),
         -2014 => Some("请求过于频繁（-2014），请稍候几分钟后再试"),
         _ => None,
     }
@@ -1309,10 +1313,15 @@ pub fn parse_mp_web_articles(body: &str, offset: usize) -> Result<MpArticlePage,
     let articles = entries_to_chapters(entries);
     let has_more_flag = value.get("hasMore").and_then(Value::as_i64);
     let has_more = group_count > 0 && has_more_flag != Some(0);
+    let step = if group_count > 0 {
+        group_count.max(20)
+    } else {
+        0
+    };
 
     Ok(MpArticlePage {
         articles,
-        next_offset: offset.saturating_add(group_count),
+        next_offset: offset.saturating_add(step),
         has_more,
         source: "web-articles",
     })
@@ -3058,10 +3067,9 @@ mod tests {
     fn mp_official_account_urls_parsers_and_auth_guards() {
         assert!(is_mp_book("MP_WXS_3593312790"));
         assert!(!is_mp_book("43208843"));
-        assert!(
-            reader_url("MP_WXS_3593312790")
-                .unwrap()
-                .starts_with("https://weread.qq.com/web/mp/reader/")
+        assert_eq!(
+            reader_url("MP_WXS_3593312790").unwrap(),
+            "https://weread.qq.com/web/shelf"
         );
 
         // Bare 403 or -2041 risk control must NOT be treated as expired login.
@@ -3110,7 +3118,7 @@ mod tests {
         assert!(validate_external_article_url("https://evil.example/s/abc").is_none());
         assert!(validate_external_article_url("https://mp.weixin.qq.com/other").is_none());
 
-        // Tier 1: one broadcast group with two subReviews -> 2 flattened articles, next_offset += 1
+        // Tier 1: one broadcast group with two subReviews -> 2 flattened articles, next_offset += 20 slots
         let web_body = r#"{
             "reviews": [{
                 "createTime": 1735000000,
@@ -3122,7 +3130,7 @@ mod tests {
         }"#;
         let page = parse_mp_web_articles(web_body, 5).unwrap();
         assert_eq!(page.articles.len(), 2);
-        assert_eq!(page.next_offset, 6);
+        assert_eq!(page.next_offset, 25);
         assert!(page.has_more);
         assert_eq!(page.articles[0].publish_time, Some(1_735_000_000));
         assert_eq!(
