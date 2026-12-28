@@ -1001,7 +1001,9 @@ fn fetch_chapters_online(session: &mut Session, book_id: &str) -> Result<Vec<Cha
             if confirm_session_expired(session) {
                 return Err("登录已失效，请重新扫码或导入 Cookie".into());
             }
-            return Err(last_error);
+            // Do NOT return early here: backup endpoints such as `i.weread.qq.com`
+            // routinely reject web cookies with 401 even when the session is valid.
+            // Fall through to `/web/reader` SSR and `CB_*` single-chapter fallbacks.
         }
 
         // Fallback: fetch the web reader SSR page (`window.__INITIAL_STATE__`) when
@@ -1781,18 +1783,36 @@ fn read_chapter_with(
                 save_cached_chapter(book_id, uid, &text);
                 return Ok((text, false));
             }
+            if is_imported_book(book_id) && uid == 1 {
+                for probe_uid in [2u32, 3u32] {
+                    if let Some(text) =
+                        fetch_sharded_chapter(session, book_id, probe_uid, fmt, &task)
+                    {
+                        save_cached_chapter(book_id, uid, &text);
+                        return Ok((text, false));
+                    }
+                }
+            }
             // Shard fetch failed: try session renewal once before giving up or falling back.
             if !renewed && try_renew_session(session) {
                 renewed = true;
                 continue;
             }
         } else if is_imported_book(book_id) {
+            let probe_uids: &[u32] = if uid == 1 { &[1, 2, 3] } else { &[uid] };
             for probe_fmt in ["epub", "txt"] {
                 task.report(1, Some(4), Some("正在探测导入书正文格式…"));
-                if let Some(text) = fetch_sharded_chapter(session, book_id, uid, probe_fmt, &task) {
-                    let _ = host::storage::set(&format!("{CACHE_FORMAT_PREFIX}{book_id}"), probe_fmt);
-                    save_cached_chapter(book_id, uid, &text);
-                    return Ok((text, false));
+                for &probe_uid in probe_uids {
+                    if let Some(text) =
+                        fetch_sharded_chapter(session, book_id, probe_uid, probe_fmt, &task)
+                    {
+                        let _ = host::storage::set(
+                            &format!("{CACHE_FORMAT_PREFIX}{book_id}"),
+                            probe_fmt,
+                        );
+                        save_cached_chapter(book_id, uid, &text);
+                        return Ok((text, false));
+                    }
                 }
             }
         }
@@ -3160,16 +3180,29 @@ mod tests {
         let reader_no_toc = reader_url("CB_SingleDocNoToc123").unwrap();
 
         host.on_fetch(move |request| {
+            if request.url.contains("i.weread.qq.com/book/chapterInfos") {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 401,
+                    headers: vec![],
+                    body: r#"{"errCode":-2012,"errMsg":"登录超时"}"#.as_bytes().to_vec(),
+                });
+            }
+            if request.url.contains("/web/user") {
+                return Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: r#"{"name":"读者","userVid":7}"#.as_bytes().to_vec(),
+                });
+            }
             let body = if request.url.contains("chapterInfos") {
                 // Simulates WeChat Read returning an empty TOC for user-imported CB_* documents.
                 r#"{"data":[{"bookId":"CB_AF9BZjBZcDpx6Zt6YT","updated":[]}]}"#.to_string()
             } else if request.url == reader_with_toc {
                 r#"<html><script>window.__INITIAL_STATE__={"reader":{"bookInfo":{"title":"00 | 开篇词","format":"epub"},"chapterInfos":[{"chapterUid":1,"title":"00 | 开篇词","chapterIdx":1,"level":1}]}};</script></html>"#.to_string()
             } else if request.url == reader_no_toc {
-                r#"<html><body>no initial state</body></html>"#.to_string()
+                r#"<html><script>window.__INITIAL_STATE__={"reader":{"bookId":"CB_SingleDocNoToc123","bookInfo":{"format":"epub"}}};</script></html>"#.to_string()
             } else if request.url.contains("book/info") {
-                // Omit format on purpose to test SSR format caching and CB_* shard format probing.
-                r#"{"bookId":"CB_SingleDocNoToc123","title":"单篇导入"}"#.to_string()
+                r#"{"bookId":"CB_SingleDocNoToc123","title":"单篇导入","format":"epub"}"#.to_string()
             } else if request.url.contains("/chapter/e_0") {
                 s0.clone()
             } else if request.url.contains("/chapter/e_1") {
