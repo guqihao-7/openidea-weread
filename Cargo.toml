@@ -1,6 +1,6 @@
 [package]
 name = "openidea-weread"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "WeChat Read plugin for OpenIDEA"
 license = "MIT"
@@ -16,6 +16,7 @@ openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.59"
 qrcode = { version = "0.14", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+url = "2"
 
 [profile.release]
 opt-level = "s"

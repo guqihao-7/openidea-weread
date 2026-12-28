@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use url::{Host, Url};
 
 use crate::crypto::{calc_hash, encode_uri_component, sign_payload};
 
@@ -104,6 +105,20 @@ impl Session {
 
     pub fn cookie_header(&self) -> String {
         let mut merged = self.cookies.clone();
+        merged.insert("wr_vid".into(), self.vid.clone());
+        merged.insert("wr_skey".into(), self.skey.clone());
+        merged
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Minimal cookie header for image fetches on allowlisted WeChat Read origins:
+    /// omits the long-lived `wr_rt` refresh token so image endpoints never see it.
+    pub fn image_cookie_header(&self) -> String {
+        let mut merged = self.cookies.clone();
+        merged.remove("wr_rt");
         merged.insert("wr_vid".into(), self.vid.clone());
         merged.insert("wr_skey".into(), self.skey.clone());
         merged
@@ -709,31 +724,17 @@ pub fn mp_chapters_url(
     }
 }
 
-/// Validates that an external article URL points strictly to WeChat's `mp.weixin.qq.com/s...`.
+/// Validates that an external article URL points strictly to WeChat's `https://mp.weixin.qq.com/s...`
+/// with no backslashes, no userinfo, and standard HTTPS port.
 pub fn validate_external_article_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || trimmed
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
-    {
+    let parsed = parse_image_url(raw)?;
+    if parsed.host_str() != Some("mp.weixin.qq.com") {
         return None;
     }
-    let normalized = if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("https://{rest}")
-    } else if trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else {
-        return None;
-    };
-    if url_host(&normalized).as_deref() != Some("mp.weixin.qq.com") {
+    if !parsed.path().starts_with("/s") {
         return None;
     }
-    if !normalized.starts_with("https://mp.weixin.qq.com/s") {
-        return None;
-    }
-    Some(normalized)
+    Some(parsed.into())
 }
 
 pub fn mp_content_url(review_id: &str) -> Result<String, String> {
@@ -2173,19 +2174,24 @@ pub fn blocks_from_html(html: &str) -> ChapterText {
     limit_blocks(blocks, false)
 }
 
-/// Validates and normalizes a remote image URL extracted from chapter HTML.
-pub fn normalize_image_url(raw: &str) -> Option<String> {
+/// Parses and canonicalizes a remote image URL once via [`url::Url`].
+///
+/// Rejects backslashes (`\`), userinfo (`@` in authority), non-default ports,
+/// IP literals, `localhost`, and any control/whitespace characters so the
+/// canonical URL sent to the host transport and the cookie-origin check can
+/// never disagree.
+pub fn parse_image_url(raw: &str) -> Option<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return None;
     }
     if trimmed
         .bytes()
-        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace() || b == b'\\')
     {
         return None;
     }
-    let normalized = if let Some(rest) = trimmed.strip_prefix("//") {
+    let candidate = if let Some(rest) = trimmed.strip_prefix("//") {
         format!("https://{rest}")
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
         // Upgrade HTTP image URLs to HTTPS because OpenIDEA `net:<host>` grants HTTPS.
@@ -2195,31 +2201,58 @@ pub fn normalize_image_url(raw: &str) -> Option<String> {
     } else {
         return None;
     };
-    let host = url_host(&normalized)?;
-    if host.is_empty() || host == "localhost" || host.starts_with("127.") || host.starts_with('[') {
+
+    // Reject any `@` inside the raw authority component (including empty userinfo like `https://@host/`).
+    let after_scheme = candidate.strip_prefix("https://")?;
+    let raw_authority = after_scheme.split(['/', '?', '#']).next()?;
+    if raw_authority.is_empty() || raw_authority.contains('@') || raw_authority.contains('\\') {
         return None;
     }
-    Some(normalized)
+
+    let parsed = Url::parse(&candidate).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.as_str().contains('\\')
+    {
+        return None;
+    }
+    match parsed.host()? {
+        Host::Domain(domain)
+            if !domain.is_empty()
+                && !domain.eq_ignore_ascii_case("localhost")
+                && domain.contains('.') =>
+        {
+            Some(parsed)
+        }
+        _ => None,
+    }
 }
 
-/// Returns true only when the URL belongs to `weread.qq.com` or `*.weread.qq.com`
-/// so session cookies are never forwarded to third-party hosts.
-pub fn is_weread_cookie_host(url: &str) -> bool {
-    let Some(host) = url_host(url) else {
+/// Validates and canonicalizes a remote image URL extracted from chapter HTML.
+pub fn normalize_image_url(raw: &str) -> Option<String> {
+    parse_image_url(raw).map(Into::into)
+}
+
+/// Narrow HTTPS origin allowlist for attaching WeChat Read image session cookies.
+///
+/// Only standard-port `https://` URLs with no userinfo/backslashes on explicit
+/// first-party WeChat Read hosts receive cookies; all other image hosts omit credentials.
+pub fn is_weread_cookie_origin(url: &Url) -> bool {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.as_str().contains('\\')
+    {
         return false;
-    };
-    host == "weread.qq.com" || host.ends_with(".weread.qq.com")
-}
-
-/// Extracts the lowercased hostname (without port) from an `https://` URL.
-pub fn url_host(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    let host = host_port.split(':').next()?.trim().to_ascii_lowercase();
-    if host.is_empty() { None } else { Some(host) }
+    }
+    matches!(
+        url.host(),
+        Some(Host::Domain(host))
+            if matches!(host, "weread.qq.com" | "res.weread.qq.com" | "i.weread.qq.com")
+    )
 }
 
 /// Determines the image MIME type from HTTP headers or magic bytes.
@@ -3183,5 +3216,46 @@ mod tests {
         }
         .clamped();
         assert_eq!(prefs.shelf_group, "mp");
+    }
+
+    #[test]
+    fn image_url_parser_rejects_backslashes_userinfo_and_scopes_cookie_origins() {
+        // Backslash authority confusion and userinfo must be rejected outright.
+        assert!(parse_image_url(r"https://sample.myqcloud.com\@weread.qq.com/image.png").is_none());
+        assert!(parse_image_url("https://user@weread.qq.com/image.png").is_none());
+        assert!(parse_image_url("https://user:pass@res.weread.qq.com/image.png").is_none());
+        assert!(parse_image_url("https://@weread.qq.com/image.png").is_none());
+        assert!(parse_image_url("https://res.weread.qq.com:8443/image.png").is_none());
+        assert!(parse_image_url("https://127.0.0.1/image.png").is_none());
+        assert!(parse_image_url("https://localhost/image.png").is_none());
+        assert!(parse_image_url(r"https://weread.qq.com/img\a.png").is_none());
+
+        // Extraction from chapter HTML must not preserve the malicious src.
+        let html = r#"<p>正文</p><img src="https://sample.myqcloud.com\@weread.qq.com/image.png" alt="bad" />"#;
+        let parsed = parse_chapter_body(html).unwrap();
+        let img = parsed.blocks.iter().find(|b| b.kind == "image").unwrap();
+        assert_eq!(img.src, None);
+
+        // Narrow HTTPS origin allowlist for cookies.
+        let allowed = parse_image_url("https://res.weread.qq.com/wrepub/a.png").unwrap();
+        assert!(is_weread_cookie_origin(&allowed));
+        let cdn = parse_image_url("https://sample.myqcloud.com/a.png").unwrap();
+        assert!(!is_weread_cookie_origin(&cdn));
+        let unknown_sub = parse_image_url("https://other.weread.qq.com/a.png").unwrap();
+        assert!(!is_weread_cookie_origin(&unknown_sub));
+
+        // Image cookie header must omit long-lived wr_rt refresh token.
+        let session = Session {
+            vid: "7".into(),
+            skey: "dummy-skey".into(),
+            name: "测试".into(),
+            cookies: BTreeMap::from([
+                ("wr_rt".into(), "dummy-rt".into()),
+                ("wr_gid".into(), "123".into()),
+            ]),
+        };
+        let img_cookie = session.image_cookie_header();
+        assert!(img_cookie.contains("wr_skey=dummy-skey"));
+        assert!(!img_cookie.contains("wr_rt="));
     }
 }

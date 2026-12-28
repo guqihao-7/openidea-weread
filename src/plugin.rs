@@ -15,22 +15,23 @@ use openidea_plugin::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use url::Url;
 
 use crate::client::{
     Chapter, ChapterText, LOGIN_POLL_MS, LoginUpdate, MpArticlePage, Prefs, READ_TIMEOUT_MS,
     Session, USER_AGENT, absorb_cookies, anonymous_headers, auth_headers, book_info_url,
     book_progress_url, bookmark_list_urls, category_page_url, chapter_list_body, chapter_list_urls,
     chapter_markdown, chapter_shard_body, chapter_shard_url, chapter_thoughts_url, confirm_url,
-    extract_cookies, image_mime_type, is_mp_book, is_renewal_dead, is_weread_cookie_host,
+    extract_cookies, image_mime_type, is_mp_book, is_renewal_dead, is_weread_cookie_origin,
     legacy_chapter_urls, login_info_url, login_uid_url, mp_articles_url, mp_chapters_url,
-    mp_content_url, mp_cover_url, normalize_image_url, notes_markdown, parse_book_info,
-    parse_book_progress, parse_category_books, parse_chapter_body, parse_chapter_thoughts,
-    parse_chapters, parse_login_info, parse_login_uid, parse_mp_article_html, parse_mp_cover,
+    mp_content_url, mp_cover_url, notes_markdown, parse_book_info, parse_book_progress,
+    parse_category_books, parse_chapter_body, parse_chapter_thoughts, parse_chapters,
+    parse_image_url, parse_login_info, parse_login_uid, parse_mp_article_html, parse_mp_cover,
     parse_mp_mobile_chapters, parse_mp_web_articles, parse_notes, parse_plain_chapter,
     parse_search_results, parse_shelf, parse_user_name, reader_url, renewal_body,
     renewal_succeeded, renewal_url, report_progress_body, report_progress_url, review_list_urls,
     risk_control_error, search_books_url, shelf_add_body, shelf_add_url, shelf_urls, site_url,
-    unauthorized, url_host, user_info_urls, valid_id, validate_external_article_url,
+    unauthorized, user_info_urls, valid_id, validate_external_article_url,
 };
 use crate::crypto::{base64_encode, decode_shard, verify_shard};
 use crate::qr;
@@ -1212,7 +1213,7 @@ fn category_books(category_id: &str) -> Result<Value, String> {
 }
 
 fn fetch_image(raw_url: &str, is_chapter: bool) -> Result<Value, String> {
-    let Some(url) = normalize_image_url(raw_url) else {
+    let Some(canonical_url) = parse_image_url(raw_url) else {
         return Ok(json!({
             "type": "image-error",
             "url": raw_url,
@@ -1220,26 +1221,32 @@ fn fetch_image(raw_url: &str, is_chapter: bool) -> Result<Value, String> {
         }));
     };
 
-    let build_req = |target: &str, timeout_ms: u32| {
-        let mut request = HttpRequest::get(target)
+    let build_req = |target: &Url, timeout_ms: u32| {
+        let mut request = HttpRequest::get(target.as_str())
             .header("User-Agent", USER_AGENT)
             .header("Referer", "https://weread.qq.com/")
             .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
-        if is_weread_cookie_host(target)
+        if is_weread_cookie_origin(target)
             && let Ok(Some(session)) = load_session()
         {
-            request = request.header("Cookie", &session.cookie_header());
+            request = request.header("Cookie", &session.image_cookie_header());
         }
         request.timeout_ms = Some(timeout_ms);
         request
     };
 
-    let cos_fallback_url = (!url.contains('?')
-        && url_host(&url).is_some_and(|h| h.ends_with(".myqcloud.com")))
-    .then(|| format!("{url}?imageMogr2/thumbnail/2400x2400>/quality/85"));
+    let cos_fallback_url = (canonical_url.query().is_none()
+        && canonical_url
+            .host_str()
+            .is_some_and(|h| h.ends_with(".myqcloud.com")))
+    .then(|| {
+        let mut fallback = canonical_url.clone();
+        fallback.set_query(Some("imageMogr2/thumbnail/2400x2400>/quality/85"));
+        fallback
+    });
 
     let mut slow_task: Option<host::Task> = None;
-    let first_attempt = host::fetch(&build_req(&url, 4_000));
+    let first_attempt = host::fetch(&build_req(&canonical_url, 4_000));
     let fetched = match first_attempt {
         Ok(res) => Ok(res),
         Err(err) if is_chapter && is_timeout(&err.to_string()) => {
@@ -1248,7 +1255,7 @@ fn fetch_image(raw_url: &str, is_chapter: bool) -> Result<Value, String> {
             let task = host::begin_task("微信读书: 加载高清插图", false);
             task.report(0, None, Some("高清插图较大，正在下载…"));
             slow_task = Some(task);
-            host::fetch(&build_req(&url, IMAGE_TIMEOUT_MS))
+            host::fetch(&build_req(&canonical_url, IMAGE_TIMEOUT_MS))
         }
         Err(err) => Err(err),
     };
@@ -1256,13 +1263,13 @@ fn fetch_image(raw_url: &str, is_chapter: bool) -> Result<Value, String> {
     let mut response = match fetched {
         Ok(res) => res,
         Err(Error::Denied(cap)) => {
-            let host_name = url_host(&url).unwrap_or_default();
+            let host_name = canonical_url.host_str().unwrap_or_default();
             let friendly = if cap.starts_with("net.http:") {
                 format!(
                     "图片重定向到非加密 HTTP 地址（{cap}），已被安全沙箱拦截，请点击「浏览器」查看原图"
                 )
             } else if let Some(denied_host) = cap.strip_prefix("net:") {
-                if denied_host.eq_ignore_ascii_case(&host_name) {
+                if denied_host.eq_ignore_ascii_case(host_name) {
                     format!(
                         "图片域名 {host_name} 未获网络权限（{cap}），请在 设置 › 插件 › 微信读书 中确认勾选并重载插件"
                     )
@@ -1287,7 +1294,7 @@ fn fetch_image(raw_url: &str, is_chapter: bool) -> Result<Value, String> {
             let lower = msg.to_ascii_lowercase();
             let too_large =
                 lower.contains("limit") || lower.contains("too large") || lower.contains("16 m");
-            if too_large && let Some(fallback) = cos_fallback_url.as_deref() {
+            if too_large && let Some(fallback) = cos_fallback_url.as_ref() {
                 if let Some(task) = slow_task.as_ref() {
                     task.report(0, None, Some("原图超过 16 MB，尝试加载压缩版…"));
                 }
@@ -1324,7 +1331,7 @@ fn fetch_image(raw_url: &str, is_chapter: bool) -> Result<Value, String> {
         }));
     }
     if response.body.len() > MAX_IMAGE_BYTES {
-        if let Some(fallback) = cos_fallback_url.as_deref()
+        if let Some(fallback) = cos_fallback_url.as_ref()
             && let Ok(res) = host::fetch(&build_req(fallback, IMAGE_TIMEOUT_MS))
             && (200..300).contains(&res.status)
             && !res.body.is_empty()
@@ -2585,11 +2592,20 @@ mod tests {
         )
         .unwrap();
         host.on_fetch(|request| {
-            let has_cookie = request.headers.iter().any(|(k, _)| k == "Cookie");
+            let cookie_val = request
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Cookie")
+                .map(|(_, v)| v.as_str());
             if request.url.contains("res.weread.qq.com") {
-                assert!(has_cookie, "weread subdomain should include session cookie");
+                let c = cookie_val.expect("allowlisted weread image origin should include session cookie");
+                assert!(c.contains("wr_skey=secret-skey"));
+                assert!(!c.contains("wr_rt="), "image fetch must not send wr_rt refresh token");
             } else {
-                assert!(!has_cookie, "third-party CDN must not receive session cookie");
+                assert!(
+                    cookie_val.is_none(),
+                    "third-party CDN must not receive session cookie"
+                );
             }
             Ok(openidea_plugin::HttpResponse {
                 status: 200,
@@ -2612,6 +2628,76 @@ mod tests {
             json!({"type": "fetch-image", "url": "https://wfqqreader-1252317822.image.myqcloud.com/b.png"}),
         );
         assert_eq!(r2["type"], "image-data", "{r2}");
+    }
+
+    #[test]
+    fn fetch_image_rejects_backslash_and_userinfo_without_leaking_cookies() {
+        let host = MockHost::install().with_capabilities(&[
+            "storage",
+            "net:sample.myqcloud.com",
+            "net:res.weread.qq.com",
+            "net:other.weread.qq.com",
+        ]);
+        host::storage::set(
+            SESSION_KEY,
+            &json!({
+                "vid": "7",
+                "skey": "dummy-skey",
+                "name": "读者",
+                "cookies": {"wr_rt": "dummy-rt", "wr_gid": "99"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+        let seen = requests.clone();
+        host.on_fetch(move |request| {
+            let has_cookie = request
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("cookie"));
+            seen.lock().unwrap().push((request.url.clone(), has_cookie));
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+            })
+        });
+
+        let mut plugin = Weread;
+        for bad_url in [
+            r"https://sample.myqcloud.com\@weread.qq.com/image.png",
+            "https://user:pass@res.weread.qq.com/image.png",
+            "https://@weread.qq.com/image.png",
+            "https://res.weread.qq.com:8443/image.png",
+        ] {
+            let reply = message(
+                &mut plugin,
+                &host,
+                json!({"type": "fetch-image", "url": bad_url, "kind": "chapter"}),
+            );
+            assert_eq!(reply["type"], "image-error", "must reject {bad_url}: {reply}");
+        }
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "rejected malicious URLs must never reach host::fetch"
+        );
+
+        // Non-allowlisted subdomain (not in explicit cookie origin allowlist) must omit Cookie header.
+        let reply_other = message(
+            &mut plugin,
+            &host,
+            json!({"type": "fetch-image", "url": "https://other.weread.qq.com/image.png", "kind": "chapter"}),
+        );
+        assert_eq!(reply_other["type"], "image-data", "{reply_other}");
+        let log = requests.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].0, "https://other.weread.qq.com/image.png");
+        assert!(
+            !log[0].1,
+            "non-allowlisted image host must not receive Cookie header"
+        );
     }
 
     #[test]
