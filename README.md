@@ -25,15 +25,18 @@
   - **双向云端进度同步 & 后台预缓存**：切章自动后台预缓存下一章实现秒翻页；打开书籍读取云端进度，阅读时按设置将当前章节进度同步回微信读书云端（手机与 IDE 无缝衔接），并记住每章滚动位置。
   - **笔记与书友想法**：支持查看本书个人划线/想法（可一键导出为只读 Markdown 编辑器标签）以及「本章书友想法」。
   - **排版与快捷键**：字号（14–32px）、宋体/黑体切换、4 套主题（跟随主题 / 暖纸 / 护眼绿 / 暗夜）、三档行距、首行缩进、章内搜索（`Ctrl/Cmd+F`）、目录筛选（`T`）、`←`/`→` 切章、`Space`/`Shift+Space` 与 `J`/`K` 平滑滚动、`Esc` 关闭浮层（设置面板内置快捷键速查）。
+  - **个人导入书（`CB_*`）与原版 PDF 侧边栏阅读**：自动兼容个人导入的 EPUB/TXT/PDF；当无文字分片或点击「查看原版 PDF」时，通过 `res.weread.qq.com/cos/download` 安全拉取（第三方 COS 链接不附带 Cookie、最高 16 MiB 分片回传）并在侧边栏以 `pdfjs-dist` Canvas 逐页渲染，支持页码跳转、80%–240% 缩放与暗色反色。
 - **编辑器与浏览器联动**：支持将当前章/公众号文章或全书笔记以只读 Markdown 标签打开在 OpenIDEA 编辑区，或使用真实哈希链接（`/web/reader/<hash>`、`/web/mp/reader/<hash>`）直达网页版原阅读器。
 
 命令面板中可搜索「微信读书:」执行打开、刷新书架、导入 Cookie、编辑器打开当前章、导出本书笔记、浏览器打开、退出登录等命令。
 
 ## 构建
 
-需要 Rust 1.85 或更新（`edition = "2024"`），以及 `wasm32-wasip2` 目标。SDK 固定在 OpenIDEA 标签 [`v0.1.59`](https://github.com/l0ng-ai/openidea/releases/tag/v0.1.59)（插件 API 1.22）。
+需要 Rust 1.85 或更新（`edition = "2024"`，`wasm32-wasip2` 目标）以及 Node.js 22+（用于从 `package-lock.json` 同步 `pdfjs-dist` 前端渲染组件与中文 CMap）。SDK 固定在 OpenIDEA 标签 [`v0.1.59`](https://github.com/l0ng-ai/openidea/releases/tag/v0.1.59)（插件 API 1.22）。
 
 ```bash
+npm ci
+npm run build:web
 rustup target add wasm32-wasip2
 cargo test
 cargo clippy --all-targets -- -D warnings

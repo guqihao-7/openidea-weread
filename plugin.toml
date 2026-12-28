@@ -1,11 +1,11 @@
 id = "guqihao.weread"
 name = "微信读书"
-version = "0.4.4"
-description = "在 OpenIDEA 侧边栏阅读微信读书：书架封面与书籍/公众号筛选、书城榜单搜书、公众号分页历史文章、章节正文/代码块/插图/行内注释、书友想法、云端进度双向同步与本地预缓存。"
+version = "0.4.5"
+description = "在 OpenIDEA 侧边栏阅读微信读书：书架封面与书籍/公众号筛选、书城榜单搜书、公众号分页历史文章、章节正文/代码块/插图/行内注释、个人导入 PDF 内嵌阅读、书友想法、云端进度双向同步与本地预缓存。"
 authors = ["guqihao-7"]
 homepage = "https://github.com/guqihao-7/openidea-weread"
 license = "MIT"
-change-notes = "0.4.4 — 修复 i.weread.qq.com 目录接口返回 401 时提前中断导致 CB_* 个人导入书无法进入单章兜底的问题，并支持 CB_* 单章正文自动探测章节 uid。"
+change-notes = "0.4.5 — 支持个人导入书（CB_*）与原版 PDF 侧边栏 Canvas 阅读（基于 pdfjs-dist，含缩放/翻页/暗色反色与一键切换重排文字版），并修复 EPUB 源码换行误断段与英文字距异常。"
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.19"
