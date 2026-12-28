@@ -23,7 +23,7 @@ if (!fs.existsSync(pkgDir)) {
 fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(cmapsOut, { recursive: true });
 
-for (const name of ["pdf.min.mjs", "pdf.worker.min.mjs"]) {
+for (const name of ["pdf.min.js", "pdf.worker.min.js"]) {
   fs.copyFileSync(
     path.join(pkgDir, "legacy", "build", name),
     path.join(outDir, name),

@@ -295,15 +295,56 @@ function cleanupPdfViewer() {
   activePdf = null;
 }
 
+function loadClassicScript(src) {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[data-pdfjs-src="${src}"]`);
+    if (existing) {
+      if (existing.dataset.loaded === "1") {
+        resolve();
+        return;
+      }
+      existing.addEventListener("load", () => resolve(), { once: true });
+      existing.addEventListener("error", () => reject(new Error(`加载脚本失败：${src}`)), {
+        once: true,
+      });
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = src;
+    script.async = false;
+    script.dataset.pdfjsSrc = src;
+    script.addEventListener(
+      "load",
+      () => {
+        script.dataset.loaded = "1";
+        resolve();
+      },
+      { once: true }
+    );
+    script.addEventListener(
+      "error",
+      () => {
+        script.remove();
+        reject(new Error(`无法加载 PDF 渲染组件（${src}），请先运行 npm ci && npm run build:web`));
+      },
+      { once: true }
+    );
+    document.head.append(script);
+  });
+}
+
 async function loadPdfJsRuntime() {
   if (!pdfjsLoaderPromise) {
     pdfjsLoaderPromise = (async () => {
-      const workerUrl = new URL("./vendor/pdfjs/pdf.worker.min.mjs", window.location.href).href;
-      const pdfUrl = new URL("./vendor/pdfjs/pdf.min.mjs", window.location.href).href;
-      const workerMod = await import(workerUrl);
-      globalThis.pdfjsWorker = workerMod;
-      const pdfjs = await import(pdfUrl);
-      pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+      const workerSrc = "./vendor/pdfjs/pdf.worker.min.js";
+      const libSrc = "./vendor/pdfjs/pdf.min.js";
+      await loadClassicScript(workerSrc);
+      await loadClassicScript(libSrc);
+      const pdfjs = globalThis.pdfjsLib;
+      if (!pdfjs || typeof pdfjs.getDocument !== "function") {
+        throw new Error("PDF.js 运行时未正确初始化");
+      }
+      pdfjs.GlobalWorkerOptions.workerSrc = workerSrc;
       return pdfjs;
     })().catch((err) => {
       pdfjsLoaderPromise = null;

@@ -6,6 +6,6 @@
     "build:web": "node scripts/sync-pdfjs.mjs"
   },
   "dependencies": {
-    "pdfjs-dist": "4.10.38"
+    "pdfjs-dist": "3.11.174"
   }
 }
