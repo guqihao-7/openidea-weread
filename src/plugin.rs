@@ -22,17 +22,17 @@ use crate::client::{
     Session, USER_AGENT, absorb_cookies, anonymous_headers, auth_headers, book_info_url,
     book_progress_url, bookmark_list_urls, category_page_url, chapter_list_body, chapter_list_urls,
     chapter_markdown, chapter_shard_body, chapter_shard_url, chapter_thoughts_url, confirm_url,
-    extract_cookies, image_mime_type, is_imported_book, is_mp_book, is_renewal_dead,
-    is_weread_cookie_origin, legacy_chapter_urls, login_info_url, login_uid_url, mp_articles_url,
-    mp_chapters_url, mp_content_url, mp_cover_url, notes_markdown, parse_book_info,
-    parse_book_progress, parse_category_books, parse_chapter_body, parse_chapter_thoughts,
-    parse_chapters, parse_image_url, parse_login_info, parse_login_uid, parse_mp_article_html,
-    parse_mp_cover, parse_mp_mobile_chapters, parse_mp_web_articles, parse_notes,
-    parse_plain_chapter, parse_reader_page_chapters, parse_search_results, parse_shelf,
-    parse_user_name, reader_url, renewal_body,
-    renewal_succeeded, renewal_url, report_progress_body, report_progress_url, review_list_urls,
-    risk_control_error, search_books_url, shelf_add_body, shelf_add_url, shelf_urls, site_url,
-    unauthorized, user_info_urls, valid_id, validate_external_article_url,
+    cos_pdf_direct_url, cos_pdf_download_url, extract_cookies, image_mime_type, is_imported_book,
+    is_mp_book, is_pdf_bytes, is_renewal_dead, is_weread_cookie_origin, legacy_chapter_urls,
+    login_info_url, login_uid_url, mp_articles_url, mp_chapters_url, mp_content_url, mp_cover_url,
+    notes_markdown, parse_book_info, parse_book_progress, parse_category_books, parse_chapter_body,
+    parse_chapter_thoughts, parse_chapters, parse_cos_download_url, parse_image_url,
+    parse_login_info, parse_login_uid, parse_mp_article_html, parse_mp_cover,
+    parse_mp_mobile_chapters, parse_mp_web_articles, parse_notes, parse_plain_chapter,
+    parse_reader_page_chapters, parse_search_results, parse_shelf, parse_user_name, reader_url,
+    renewal_body, renewal_succeeded, renewal_url, report_progress_body, report_progress_url,
+    review_list_urls, risk_control_error, search_books_url, shelf_add_body, shelf_add_url,
+    shelf_urls, site_url, unauthorized, user_info_urls, valid_id, validate_external_article_url,
 };
 use crate::crypto::{base64_encode, decode_shard, verify_shard};
 use crate::qr;
@@ -55,10 +55,12 @@ const CACHE_FORMAT_PREFIX: &str = "cache.fmt.";
 const MAX_CACHED_CHAPTERS: usize = 40;
 const MP_PAGE_SIZE: usize = 30;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PDF_BYTES: usize = 16 * 1024 * 1024;
 const SINGLE_MSG_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 /// Exact multiple of 3 bytes so every Base64 chunk decodes independently without mid-stream padding.
 const IMAGE_RAW_CHUNK_BYTES: usize = 1_536 * 1024;
 const IMAGE_TIMEOUT_MS: u32 = 20_000;
+const PDF_TIMEOUT_MS: u32 = 30_000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -246,6 +248,10 @@ fn dispatch(text: &str) -> Result<Value, String> {
         "fetch-image" => fetch_image(
             request.get("url").and_then(Value::as_str).unwrap_or(""),
             request.get("kind").and_then(Value::as_str) == Some("chapter"),
+        ),
+        "fetch-pdf" => fetch_pdf(
+            request.get("bookId").and_then(Value::as_str).unwrap_or(""),
+            request.get("reqId").cloned(),
         ),
         "save-scroll" => save_scroll(&request),
         "notes" => notes(request.get("bookId").and_then(Value::as_str).unwrap_or("")),
@@ -1142,6 +1148,12 @@ fn chapter(request: &Value) -> Result<Value, String> {
         report_progress_best_effort(&mut session, book_id, uid, chapter_idx);
     }
 
+    let cached_fmt = host::storage::get(&format!("{CACHE_FORMAT_PREFIX}{book_id}"))
+        .ok()
+        .flatten();
+    let pdf_available = text.encrypted
+        && (is_imported_book(book_id) || cached_fmt.as_deref() == Some("pdf"));
+
     let scroll_ratio = load_scroll_ratio(book_id, uid);
     Ok(json!({
         "type": "chapter",
@@ -1151,6 +1163,7 @@ fn chapter(request: &Value) -> Result<Value, String> {
         "paragraphs": text.paragraphs,
         "blocks": text.blocks,
         "encrypted": text.encrypted,
+        "pdfAvailable": pdf_available,
         "truncated": text.truncated,
         "fromCache": from_cache,
         "scrollRatio": scroll_ratio,
@@ -1429,6 +1442,240 @@ fn fetch_image(raw_url: &str, is_chapter: bool) -> Result<Value, String> {
         "type": "image-error",
         "url": raw_url,
         "message": "图片为空",
+    }))
+}
+
+fn fetch_pdf(book_id: &str, req_id: Option<Value>) -> Result<Value, String> {
+    if !valid_id(book_id) {
+        return Ok(json!({
+            "type": "pdf-error",
+            "bookId": book_id,
+            "message": "书目编号无效",
+        }));
+    }
+    let mut session = match require_session() {
+        Ok(s) => s,
+        Err(msg) => {
+            return Ok(json!({
+                "type": "pdf-error",
+                "bookId": book_id,
+                "message": msg,
+            }));
+        }
+    };
+
+    let task = host::begin_task("微信读书: 下载 PDF", false);
+    task.report(0, Some(4), Some("正在获取 PDF 下载地址…"));
+
+    let build_pdf_req = |target: &Url, session: &Session, timeout_ms: u32| {
+        let mut req = HttpRequest::get(target.as_str())
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", "https://weread.qq.com/")
+            .header("Accept", "application/pdf,application/json,*/*");
+        if is_weread_cookie_origin(target) {
+            req = req.header("Cookie", &session.image_cookie_header());
+        }
+        req.timeout_ms = Some(timeout_ms);
+        req
+    };
+
+    let map_fetch_error = |err: Error, target: &Url| -> Value {
+        match err {
+            Error::Denied(cap) => {
+                let host_name = target.host_str().unwrap_or_default();
+                let friendly = if cap.starts_with("net.http:") {
+                    format!(
+                        "PDF 重定向到非加密 HTTP 地址（{cap}），已被安全沙箱拦截，请点击「浏览器」阅读"
+                    )
+                } else if let Some(denied_host) = cap.strip_prefix("net:") {
+                    if denied_host.eq_ignore_ascii_case(host_name) {
+                        format!(
+                            "PDF 域名 {host_name} 未获网络权限（{cap}），请在 设置 › 插件 › 微信读书 中确认勾选并重载插件"
+                        )
+                    } else {
+                        format!(
+                            "PDF 从 {host_name} 重定向到 {denied_host}，该目标域名未获网络权限（{cap}），请点击「浏览器」阅读"
+                        )
+                    }
+                } else {
+                    format!("PDF 缺少网络权限（{cap}），请在 设置 › 插件 › 微信读书 中允许")
+                };
+                json!({
+                    "type": "pdf-error",
+                    "bookId": book_id,
+                    "message": friendly,
+                    "deniedCapability": cap,
+                })
+            }
+            other => {
+                let msg = other.to_string();
+                let lower = msg.to_ascii_lowercase();
+                let too_large = lower.contains("limit")
+                    || lower.contains("too large")
+                    || lower.contains("16 m");
+                let friendly = if too_large {
+                    "该 PDF 超过插件 16 MB 单次下载上限，请点击「浏览器」阅读原版".into()
+                } else {
+                    format!("PDF 下载失败：{msg}")
+                };
+                json!({
+                    "type": "pdf-error",
+                    "bookId": book_id,
+                    "message": friendly,
+                })
+            }
+        }
+    };
+
+    let endpoint_raw = cos_pdf_download_url(book_id)?;
+    let Some(endpoint_url) = parse_image_url(&endpoint_raw) else {
+        return Ok(json!({
+            "type": "pdf-error",
+            "bookId": book_id,
+            "message": "PDF 下载地址无效",
+        }));
+    };
+
+    let mut renewed = false;
+    let pdf_bytes: Vec<u8> = loop {
+        let first_resp = match host::fetch(&build_pdf_req(&endpoint_url, &session, PDF_TIMEOUT_MS))
+        {
+            Ok(res) => res,
+            Err(err) => return Ok(map_fetch_error(err, &endpoint_url)),
+        };
+        absorb_cookies(&mut session, &first_resp.headers);
+        let _ = save_session(&session);
+
+        if (200..300).contains(&first_resp.status) && is_pdf_bytes(&first_resp.body) {
+            break first_resp.body;
+        }
+
+        let first_text = String::from_utf8_lossy(&first_resp.body).into_owned();
+        if let Some(msg) = risk_control_error(&first_text) {
+            return Ok(json!({
+                "type": "pdf-error",
+                "bookId": book_id,
+                "message": msg,
+            }));
+        }
+        if unauthorized(first_resp.status, &first_text) {
+            if !renewed && try_renew_session(&mut session) {
+                renewed = true;
+                continue;
+            }
+            if confirm_session_expired(&mut session) {
+                return Ok(json!({
+                    "type": "pdf-error",
+                    "bookId": book_id,
+                    "message": "登录已失效，请重新扫码或导入 Cookie",
+                }));
+            }
+        }
+
+        // Resolve canonical signed COS download URL and fetch raw PDF bytes without leaking cookies.
+        if (200..300).contains(&first_resp.status)
+            && let Some(download_url) = parse_cos_download_url(&first_text)
+        {
+            task.report(1, Some(4), Some("正在下载原始 PDF…"));
+            let pdf_resp =
+                match host::fetch(&build_pdf_req(&download_url, &session, PDF_TIMEOUT_MS)) {
+                    Ok(res) => res,
+                    Err(err) => return Ok(map_fetch_error(err, &download_url)),
+                };
+            if !(200..300).contains(&pdf_resp.status) {
+                return Ok(json!({
+                    "type": "pdf-error",
+                    "bookId": book_id,
+                    "message": format!("PDF 文件下载失败（HTTP {}），请点击「浏览器」阅读原版", pdf_resp.status),
+                }));
+            }
+            if pdf_resp.body.len() > MAX_PDF_BYTES {
+                return Ok(json!({
+                    "type": "pdf-error",
+                    "bookId": book_id,
+                    "message": "该 PDF 超过插件 16 MB 单次下载上限，请点击「浏览器」阅读原版",
+                }));
+            }
+            if is_pdf_bytes(&pdf_resp.body) {
+                break pdf_resp.body;
+            }
+            return Ok(json!({
+                "type": "pdf-error",
+                "bookId": book_id,
+                "message": "返回内容不是有效的 PDF 文件，请点击「浏览器」阅读原版",
+            }));
+        }
+
+        // Fallback: try direct `/cos/download?bookId=...` without `getUrl=1`.
+        if let Ok(direct_raw) = cos_pdf_direct_url(book_id)
+            && let Some(direct_url) = parse_image_url(&direct_raw)
+        {
+            task.report(1, Some(4), Some("尝试直连下载 PDF…"));
+            match host::fetch(&build_pdf_req(&direct_url, &session, PDF_TIMEOUT_MS)) {
+                Ok(res)
+                    if (200..300).contains(&res.status)
+                        && res.body.len() <= MAX_PDF_BYTES
+                        && is_pdf_bytes(&res.body) =>
+                {
+                    break res.body;
+                }
+                Err(err) => return Ok(map_fetch_error(err, &direct_url)),
+                _ => {}
+            }
+        }
+
+        return Ok(json!({
+            "type": "pdf-error",
+            "bookId": book_id,
+            "message": "未能获取到该书的原始 PDF 文件（可能是付费/加密章节），请点击「浏览器」阅读原版",
+        }));
+    };
+
+    if pdf_bytes.len() > MAX_PDF_BYTES {
+        return Ok(json!({
+            "type": "pdf-error",
+            "bookId": book_id,
+            "message": "该 PDF 超过插件 16 MB 单次下载上限，请点击「浏览器」阅读原版",
+        }));
+    }
+
+    let _ = host::storage::set(&format!("{CACHE_FORMAT_PREFIX}{book_id}"), "pdf");
+    let total_bytes = pdf_bytes.len();
+    let chunks: Vec<&[u8]> = pdf_bytes.chunks(IMAGE_RAW_CHUNK_BYTES).collect();
+    let total = chunks.len();
+    for (index, chunk) in chunks.iter().enumerate() {
+        task.report(
+            (2 + (index * 2) / total.max(1)) as u32,
+            Some(4),
+            Some("正在传输 PDF 到阅读器…"),
+        );
+        let mut payload = json!({
+            "type": "pdf-chunk",
+            "bookId": book_id,
+            "bytes": total_bytes,
+            "index": index,
+            "total": total,
+            "chunk": base64_encode(chunk),
+        });
+        if index + 1 == total {
+            return Ok(payload);
+        }
+        if let (Some(id), Some(obj)) = (req_id.as_ref(), payload.as_object_mut()) {
+            obj.insert("reqId".into(), id.clone());
+        }
+        if let Err(err) = host::post_view_message(VIEW, &payload.to_string()) {
+            return Ok(json!({
+                "type": "pdf-error",
+                "bookId": book_id,
+                "message": format!("PDF 传输失败：{err}"),
+            }));
+        }
+    }
+
+    Ok(json!({
+        "type": "pdf-error",
+        "bookId": book_id,
+        "message": "PDF 内容为空",
     }))
 }
 
@@ -3257,5 +3504,102 @@ mod tests {
         );
         assert_eq!(c2["type"], "chapter", "{c2}");
         assert_eq!(c2["paragraphs"][0], "你好，我是王争");
+    }
+
+    #[test]
+    fn fetch_pdf_resolves_cos_url_without_leaking_cookies_and_chunks() {
+        let host = MockHost::install().with_capabilities(&[
+            "storage",
+            "net:res.weread.qq.com",
+            "net:weread-epub-1258476243.file.myqcloud.com",
+        ]);
+        host::storage::set(
+            SESSION_KEY,
+            &json!({
+                "vid": "7",
+                "skey": "dummy-skey",
+                "name": "读者",
+                "cookies": {"wr_rt": "dummy-rt", "wr_gid": "99"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut pdf_payload = b"%PDF-1.7\n".to_vec();
+        pdf_payload.resize(IMAGE_RAW_CHUNK_BYTES + 64, b'A');
+        let expected_pdf = pdf_payload.clone();
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let seen_clone = seen.clone();
+        host.on_fetch(move |request| {
+            let cookie = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .map(|(_, v)| v.clone());
+            seen_clone.lock().unwrap().push((request.url.clone(), cookie));
+
+            if request.url.contains("res.weread.qq.com/cos/download?getUrl=1") {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: r#"{"url":"https://weread-epub-1258476243.file.myqcloud.com/doc.pdf?sign=ok"}"#
+                        .as_bytes()
+                        .to_vec(),
+                })
+            } else if request.url.contains("weread-epub-1258476243.file.myqcloud.com/doc.pdf") {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/pdf".into())],
+                    body: pdf_payload.clone(),
+                })
+            } else {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 404,
+                    headers: vec![],
+                    body: vec![],
+                })
+            }
+        });
+
+        let mut plugin = Weread;
+        plugin
+            .handle(
+                VIEW,
+                ViewEvent::Message(
+                    json!({"type": "fetch-pdf", "bookId": "CB_05LGvzGxLGuh6WZ6UM", "reqId": 42})
+                        .to_string(),
+                ),
+                &host.invocation(),
+            )
+            .unwrap();
+
+        let chunks: Vec<Value> = host
+            .view_messages()
+            .into_iter()
+            .map(|(_, raw)| serde_json::from_str::<Value>(&raw).unwrap())
+            .filter(|v| v["type"] == "pdf-chunk")
+            .collect();
+        assert_eq!(chunks.len(), 2, "1.5 MiB + 64 B should split into 2 chunks");
+        assert_eq!(chunks[0]["reqId"], 42);
+        assert_eq!(chunks[1]["reqId"], 42);
+        assert_eq!(chunks[0]["bytes"], expected_pdf.len());
+
+        let mut reassembled = Vec::with_capacity(expected_pdf.len());
+        for chunk in &chunks {
+            let decoded = crate::crypto::base64_decode(chunk["chunk"].as_str().unwrap()).unwrap();
+            reassembled.extend_from_slice(&decoded);
+        }
+        assert_eq!(reassembled, expected_pdf);
+
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        let first_cookie = log[0].1.as_deref().expect("res.weread.qq.com must receive session cookie");
+        assert!(first_cookie.contains("wr_skey=dummy-skey"));
+        assert!(!first_cookie.contains("wr_rt="), "PDF fetch must not leak wr_rt");
+        assert!(
+            log[1].1.is_none(),
+            "third-party COS PDF URL must never receive Cookie header"
+        );
     }
 }

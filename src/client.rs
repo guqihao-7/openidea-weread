@@ -679,6 +679,67 @@ pub fn is_imported_book(book_id: &str) -> bool {
     book_id.starts_with("CB_")
 }
 
+/// Endpoint that resolves a signed COS download URL for user-imported raw PDFs.
+pub fn cos_pdf_download_url(book_id: &str) -> Result<String, String> {
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    Ok(format!(
+        "https://res.weread.qq.com/cos/download?getUrl=1&bookId={}",
+        encode_uri_component(book_id)
+    ))
+}
+
+/// Direct COS PDF download endpoint fallback (without `getUrl=1`).
+pub fn cos_pdf_direct_url(book_id: &str) -> Result<String, String> {
+    if !valid_id(book_id) {
+        return Err("书目编号无效".into());
+    }
+    Ok(format!(
+        "https://res.weread.qq.com/cos/download?bookId={}",
+        encode_uri_component(book_id)
+    ))
+}
+
+/// Extracts and strictly validates a canonical HTTPS download URL from
+/// `https://res.weread.qq.com/cos/download?getUrl=1&bookId=...`.
+///
+/// Reuses [`parse_image_url`] so backslashes, userinfo (`@`), non-default ports,
+/// IP literals, and `localhost` are always rejected.
+pub fn parse_cos_download_url(body: &str) -> Option<Url> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        for ptr in [
+            "/url",
+            "/downloadUrl",
+            "/download_url",
+            "/data/url",
+            "/data/downloadUrl",
+            "/data/download_url",
+        ] {
+            if let Some(raw) = value.pointer(ptr).and_then(Value::as_str)
+                && let Some(parsed) = parse_image_url(raw)
+            {
+                return Some(parsed);
+            }
+        }
+        if let Some(raw) = value.as_str() {
+            return parse_image_url(raw);
+        }
+        return None;
+    }
+    parse_image_url(trimmed)
+}
+
+/// Returns true if the leading bytes contain a valid `%PDF-` header.
+pub fn is_pdf_bytes(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
 pub fn mp_cover_url(book_id: &str) -> Result<String, String> {
     if !valid_id(book_id) {
         return Err("公众号编号无效".into());
@@ -3373,5 +3434,23 @@ mod tests {
         assert_eq!(chs2.len(), 1);
         assert_eq!(chs2[0].uid, 2);
         assert_eq!(chs2[0].title, "单篇导入");
+    }
+
+    #[test]
+    fn cos_pdf_download_url_parser_validates_strictly() {
+        let valid = r#"{"url":"https://weread-epub-1258476243.file.myqcloud.com/user_upload/doc.pdf?sign=abc"}"#;
+        let parsed = parse_cos_download_url(valid).unwrap();
+        assert_eq!(parsed.host_str(), Some("weread-epub-1258476243.file.myqcloud.com"));
+        assert!(!is_weread_cookie_origin(&parsed));
+
+        // Rejects backslash and userinfo confusion in COS download responses.
+        let evil = r#"{"url":"https://sample.myqcloud.com\\@weread.qq.com/doc.pdf"}"#;
+        assert!(parse_cos_download_url(evil).is_none());
+        let userinfo = r#"{"data":{"downloadUrl":"https://user:pass@weread.qq.com/doc.pdf"}}"#;
+        assert!(parse_cos_download_url(userinfo).is_none());
+
+        assert!(is_pdf_bytes(b"%PDF-1.7\n..."));
+        assert!(is_pdf_bytes(b"\xef\xbb\xbf%PDF-1.4\n"));
+        assert!(!is_pdf_bytes(b"<html>not a pdf</html>"));
     }
 }

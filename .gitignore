@@ -2,3 +2,5 @@
 **/*.rs.bk
 *.key
 *.oiplugin
+node_modules/
+web/vendor/pdfjs/

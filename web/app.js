@@ -98,6 +98,7 @@ const pendingReqs = {
   book: 0,
   mpMore: 0,
   chapter: 0,
+  pdf: 0,
   notes: 0,
   thoughts: 0,
   search: 0,
@@ -224,6 +225,423 @@ function clearImageMemoryCache() {
   imageErrorCache.clear();
   imageChunks.clear();
   clearPendingImageQueue();
+  cleanupPdfViewer();
+  pdfBytesCache.clear();
+  pdfChunks.clear();
+}
+
+// ── In-sidebar PDF.js Canvas Viewer (for user-imported CB_* raw PDFs) ──────
+const MAX_CACHED_PDFS = 2;
+const pdfBytesCache = new Map();
+const pdfChunks = new Map();
+let pdfjsLoaderPromise = null;
+let pdfSessionCounter = 0;
+let activePdf = null;
+
+function base64ChunksToBytes(chunks) {
+  const decoded = chunks.map((b64) => {
+    const bin = window.atob(b64 || "");
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  });
+  let totalLen = 0;
+  for (const part of decoded) totalLen += part.length;
+  const merged = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const part of decoded) {
+    merged.set(part, offset);
+    offset += part.length;
+  }
+  return merged;
+}
+
+function cachePdfBytes(bookId, bytes) {
+  if (!bookId || !bytes) return;
+  if (pdfBytesCache.has(bookId)) pdfBytesCache.delete(bookId);
+  pdfBytesCache.set(bookId, bytes);
+  while (pdfBytesCache.size > MAX_CACHED_PDFS) {
+    const oldest = pdfBytesCache.keys().next().value;
+    if (oldest) pdfBytesCache.delete(oldest);
+    else break;
+  }
+}
+
+function formatBytesMiB(bytes) {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function cleanupPdfViewer() {
+  pdfSessionCounter += 1;
+  if (!activePdf) return;
+  if (activePdf.observer) {
+    try {
+      activePdf.observer.disconnect();
+    } catch {}
+  }
+  if (activePdf.pageObserver) {
+    try {
+      activePdf.pageObserver.disconnect();
+    } catch {}
+  }
+  if (activePdf.doc) {
+    try {
+      activePdf.doc.destroy();
+    } catch {}
+  }
+  activePdf = null;
+}
+
+async function loadPdfJsRuntime() {
+  if (!pdfjsLoaderPromise) {
+    pdfjsLoaderPromise = (async () => {
+      const workerUrl = new URL("./vendor/pdfjs/pdf.worker.min.mjs", window.location.href).href;
+      const pdfUrl = new URL("./vendor/pdfjs/pdf.min.mjs", window.location.href).href;
+      const workerMod = await import(workerUrl);
+      globalThis.pdfjsWorker = workerMod;
+      const pdfjs = await import(pdfUrl);
+      pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+      return pdfjs;
+    })().catch((err) => {
+      pdfjsLoaderPromise = null;
+      throw err;
+    });
+  }
+  return pdfjsLoaderPromise;
+}
+
+function renderPdfError(hostEl, bookId, message) {
+  if (!hostEl) return;
+  cleanupPdfViewer();
+  hostEl.replaceChildren();
+  const card = el("div", "empty-card");
+  card.append(
+    el("strong", null, "未能直接渲染此 PDF"),
+    el("p", "muted", message || "无法获取或解析原始 PDF 文件。"),
+    el(
+      "p",
+      "muted pdf-hint",
+      "提示：也可以在微信读书 App 或网页里对此书点「转为电子书」，之后即可在侧边栏使用自适应排版阅读。"
+    )
+  );
+  const row = el("div", "row-actions");
+  const retry = el("button", null, "重试加载 PDF");
+  retry.addEventListener("click", () => mountPdfViewer(hostEl, bookId, true));
+  const openWeb = el("button", "primary", "在浏览器中打开原版");
+  openWeb.addEventListener("click", () => post({ type: "open-external", bookId }));
+  row.append(retry, openWeb);
+  card.append(row);
+  hostEl.append(card);
+}
+
+function mountPdfViewer(hostEl, bookId, force = false) {
+  if (!hostEl || !bookId) return;
+  cleanupPdfViewer();
+  hostEl.replaceChildren();
+  hostEl.dataset.pdfBookId = bookId;
+
+  if (!force && pdfBytesCache.has(bookId)) {
+    renderPdfBytes(hostEl, bookId, pdfBytesCache.get(bookId));
+    return;
+  }
+
+  pdfChunks.delete(bookId);
+  const loading = el("div", "empty-card pdf-loading-card");
+  const statusEl = el("p", "muted pdf-status", "正在下载原始 PDF…");
+  loading.append(el("strong", null, "PDF 阅读模式"), statusEl);
+  hostEl.append(loading);
+  post({ type: "fetch-pdf", bookId }, "pdf");
+}
+
+async function renderPdfBytes(hostEl, bookId, bytes) {
+  cleanupPdfViewer();
+  const sessionId = ++pdfSessionCounter;
+  hostEl.replaceChildren();
+  const loading = el("div", "empty-card pdf-loading-card");
+  const sizeLabel = formatBytesMiB(bytes.length);
+  loading.append(
+    el("strong", null, "PDF 阅读模式"),
+    el("p", "muted pdf-status", sizeLabel ? `正在解析 PDF（${sizeLabel}）…` : "正在解析 PDF…")
+  );
+  hostEl.append(loading);
+
+  let pdfjs;
+  let doc;
+  try {
+    pdfjs = await loadPdfJsRuntime();
+    if (sessionId !== pdfSessionCounter) return;
+    const cMapUrl = new URL("./vendor/pdfjs/cmaps/", window.location.href).href;
+    doc = await pdfjs.getDocument({
+      data: bytes.slice(),
+      cMapUrl,
+      cMapPacked: true,
+      useSystemFonts: true,
+      disableFontFace: false,
+      isEvalSupported: false,
+    }).promise;
+  } catch (err) {
+    if (sessionId !== pdfSessionCounter) return;
+    renderPdfError(hostEl, bookId, `PDF 解析失败：${err?.message || err}`);
+    return;
+  }
+
+  if (sessionId !== pdfSessionCounter) {
+    try {
+      doc.destroy();
+    } catch {}
+    return;
+  }
+
+  const numPages = doc.numPages || 0;
+  if (numPages <= 0) {
+    try {
+      doc.destroy();
+    } catch {}
+    renderPdfError(hostEl, bookId, "该 PDF 没有可显示的页面。");
+    return;
+  }
+
+  const ctx = {
+    id: sessionId,
+    bookId,
+    doc,
+    numPages,
+    zoom: 1.0,
+    invert: false,
+    currentPage: 1,
+    observer: null,
+    pageObserver: null,
+    slots: [],
+    renderedZoom: new Map(),
+    renderQueue: [],
+    rendering: false,
+    pagesWrap: null,
+    pageIndicator: null,
+    zoomLabel: null,
+    prevBtn: null,
+    nextBtn: null,
+  };
+  activePdf = ctx;
+
+  // Compute initial page aspect ratio from page 1 for stable placeholder heights.
+  let defaultRatio = 1.414;
+  try {
+    const p1 = await doc.getPage(1);
+    const vp1 = p1.getViewport({ scale: 1 });
+    if (vp1.width > 0 && vp1.height > 0) defaultRatio = vp1.height / vp1.width;
+  } catch {}
+  if (sessionId !== pdfSessionCounter) return;
+
+  hostEl.replaceChildren();
+  const viewer = el("div", "pdf-viewer");
+
+  // Compact sticky PDF toolbar
+  const toolbar = el("div", "pdf-toolbar");
+  const meta = el(
+    "span",
+    "pdf-meta",
+    sizeLabel ? `PDF · ${numPages} 页 · ${sizeLabel}` : `PDF · ${numPages} 页`
+  );
+
+  const navGroup = el("div", "pdf-btn-group");
+  const prevBtn = el("button", null, "‹");
+  prevBtn.title = "上一页";
+  const pageIndicator = el("span", "pdf-page-indicator", `1 / ${numPages}`);
+  const nextBtn = el("button", null, "›");
+  nextBtn.title = "下一页";
+  navGroup.append(prevBtn, pageIndicator, nextBtn);
+
+  const zoomGroup = el("div", "pdf-btn-group");
+  const zoomOut = el("button", null, "−");
+  zoomOut.title = "缩小";
+  const zoomLabel = el("button", "pdf-zoom-reset", "100%");
+  zoomLabel.title = "重置为适合宽度";
+  const zoomIn = el("button", null, "+");
+  zoomIn.title = "放大";
+  const invertBtn = el("button", null, "反色");
+  invertBtn.title = "暗色主题下反转 PDF 纸面颜色";
+  zoomGroup.append(zoomOut, zoomLabel, zoomIn, invertBtn);
+
+  toolbar.append(meta, navGroup, zoomGroup);
+
+  const pagesWrap = el("div", "pdf-pages");
+  viewer.append(toolbar, pagesWrap);
+  hostEl.append(viewer);
+
+  ctx.pagesWrap = pagesWrap;
+  ctx.pageIndicator = pageIndicator;
+  ctx.zoomLabel = zoomLabel;
+  ctx.prevBtn = prevBtn;
+  ctx.nextBtn = nextBtn;
+
+  const updateNavUi = () => {
+    pageIndicator.textContent = `${ctx.currentPage} / ${numPages}`;
+    prevBtn.disabled = ctx.currentPage <= 1;
+    nextBtn.disabled = ctx.currentPage >= numPages;
+  };
+
+  const scrollToPage = (pageNum) => {
+    const clamped = Math.max(1, Math.min(numPages, pageNum));
+    ctx.currentPage = clamped;
+    updateNavUi();
+    const slot = ctx.slots[clamped - 1];
+    if (slot) slot.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  prevBtn.addEventListener("click", () => scrollToPage(ctx.currentPage - 1));
+  nextBtn.addEventListener("click", () => scrollToPage(ctx.currentPage + 1));
+
+  const getBaseWidth = () => {
+    const w = pagesWrap.clientWidth || hostEl.clientWidth || main.clientWidth - 28;
+    return Math.max(240, w - 8);
+  };
+
+  const setupPageSlots = () => {
+    const targetCssWidth = Math.round(getBaseWidth() * ctx.zoom);
+    const estHeight = Math.max(180, Math.round(targetCssWidth * defaultRatio));
+    pagesWrap.replaceChildren();
+    ctx.slots = [];
+    ctx.renderedZoom.clear();
+    ctx.renderQueue = [];
+
+    for (let p = 1; p <= numPages; p += 1) {
+      const slot = el("div", "pdf-page-slot");
+      slot.dataset.page = String(p);
+      slot.style.width = `${targetCssWidth}px`;
+      slot.style.minHeight = `${estHeight}px`;
+      slot.append(el("span", "pdf-page-badge", `第 ${p} / ${numPages} 页`));
+      pagesWrap.append(slot);
+      ctx.slots.push(slot);
+    }
+  };
+
+  const drainRenderQueue = async () => {
+    if (ctx.rendering || ctx.id !== pdfSessionCounter) return;
+    ctx.rendering = true;
+    try {
+      while (ctx.renderQueue.length > 0 && ctx.id === pdfSessionCounter) {
+        const pageNum = ctx.renderQueue.shift();
+        if (ctx.renderedZoom.get(pageNum) === ctx.zoom) continue;
+        const slot = ctx.slots[pageNum - 1];
+        if (!slot) continue;
+
+        try {
+          const page = await ctx.doc.getPage(pageNum);
+          if (ctx.id !== pdfSessionCounter) return;
+          const unscaled = page.getViewport({ scale: 1 });
+          const targetCssWidth = Math.round(getBaseWidth() * ctx.zoom);
+          const cssScale = targetCssWidth / Math.max(1, unscaled.width);
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const cssViewport = page.getViewport({ scale: cssScale });
+          const renderViewport = page.getViewport({ scale: cssScale * dpr });
+
+          const canvas = document.createElement("canvas");
+          canvas.className = "pdf-page-canvas";
+          canvas.width = Math.max(1, Math.floor(renderViewport.width));
+          canvas.height = Math.max(1, Math.floor(renderViewport.height));
+          canvas.style.width = `${Math.round(cssViewport.width)}px`;
+          canvas.style.height = `${Math.round(cssViewport.height)}px`;
+
+          const renderCtx = canvas.getContext("2d", { alpha: false });
+          if (renderCtx) {
+            await page.render({ canvasContext: renderCtx, viewport: renderViewport }).promise;
+          }
+          if (ctx.id !== pdfSessionCounter) return;
+
+          slot.style.width = `${Math.round(cssViewport.width)}px`;
+          slot.style.minHeight = `${Math.round(cssViewport.height)}px`;
+          slot.replaceChildren(canvas, el("span", "pdf-page-num", `${pageNum} / ${numPages}`));
+          ctx.renderedZoom.set(pageNum, ctx.zoom);
+        } catch (err) {
+          if (ctx.id !== pdfSessionCounter) return;
+          slot.replaceChildren(
+            el("span", "pdf-page-badge", `第 ${pageNum} 页渲染失败：${err?.message || err}`)
+          );
+        }
+      }
+    } finally {
+      ctx.rendering = false;
+    }
+  };
+
+  const enqueuePageRender = (pageNum) => {
+    if (ctx.renderedZoom.get(pageNum) === ctx.zoom) return;
+    if (!ctx.renderQueue.includes(pageNum)) {
+      ctx.renderQueue.push(pageNum);
+    }
+    drainRenderQueue();
+  };
+
+  const attachObservers = () => {
+    if (ctx.observer) ctx.observer.disconnect();
+    if (ctx.pageObserver) ctx.pageObserver.disconnect();
+
+    if (typeof IntersectionObserver !== "undefined") {
+      ctx.observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const p = Number(entry.target.dataset.page);
+            if (p >= 1) enqueuePageRender(p);
+          }
+        },
+        { root: main, rootMargin: "500px 0px" }
+      );
+      ctx.pageObserver = new IntersectionObserver(
+        (entries) => {
+          let bestPage = ctx.currentPage;
+          let bestRatio = 0;
+          for (const entry of entries) {
+            if (entry.isIntersecting && entry.intersectionRatio >= bestRatio) {
+              bestRatio = entry.intersectionRatio;
+              bestPage = Number(entry.target.dataset.page) || bestPage;
+            }
+          }
+          if (bestRatio > 0 && bestPage !== ctx.currentPage) {
+            ctx.currentPage = bestPage;
+            updateNavUi();
+          }
+        },
+        { root: main, threshold: [0.15, 0.5, 0.85] }
+      );
+      for (const slot of ctx.slots) {
+        ctx.observer.observe(slot);
+        ctx.pageObserver.observe(slot);
+      }
+    } else {
+      for (let p = 1; p <= Math.min(numPages, 5); p += 1) enqueuePageRender(p);
+    }
+    // Always kick off page 1 immediately so the first page paints right away.
+    enqueuePageRender(1);
+    if (numPages > 1) enqueuePageRender(2);
+  };
+
+  const applyZoom = (nextZoom) => {
+    const clamped = Math.max(0.8, Math.min(2.4, Math.round(nextZoom * 10) / 10));
+    if (clamped === ctx.zoom) return;
+    const anchorPage = ctx.currentPage;
+    ctx.zoom = clamped;
+    zoomLabel.textContent = `${Math.round(ctx.zoom * 100)}%`;
+    setupPageSlots();
+    attachObservers();
+    const slot = ctx.slots[anchorPage - 1];
+    if (slot) slot.scrollIntoView({ behavior: "auto", block: "start" });
+  };
+
+  zoomOut.addEventListener("click", () => applyZoom(ctx.zoom - 0.2));
+  zoomIn.addEventListener("click", () => applyZoom(ctx.zoom + 0.2));
+  zoomLabel.addEventListener("click", () => applyZoom(1.0));
+  invertBtn.addEventListener("click", () => {
+    ctx.invert = !ctx.invert;
+    invertBtn.classList.toggle("active", ctx.invert);
+    pagesWrap.classList.toggle("pdf-invert", ctx.invert);
+  });
+
+  setupPageSlots();
+  attachObservers();
+  updateNavUi();
 }
 
 function enqueueImageFetch(url, force = false, kind = "cover") {
@@ -417,6 +835,7 @@ function syncChrome() {
 
 function switchTab(tab) {
   clearPendingImageQueue();
+  if (tab !== "reader") cleanupPdfViewer();
   state.activeTab = tab;
   syncChrome();
   if (tab === "store") {
@@ -1458,7 +1877,14 @@ function renderChapter(message, restoreScroll = true) {
   const hasBlocks = Array.isArray(message.blocks) && message.blocks.length > 0;
   const hasParagraphs = Array.isArray(message.paragraphs) && message.paragraphs.length > 0;
 
-  if (message.encrypted) {
+  if (message.encrypted && message.pdfAvailable) {
+    cleanupPdfViewer();
+    const pdfHost = el("div", "pdf-viewer-host");
+    pdfHost.id = "pdf-viewer-host";
+    wrap.append(pdfHost);
+    mountPdfViewer(pdfHost, state.bookId, false);
+  } else if (message.encrypted) {
+    cleanupPdfViewer();
     const empty = el("div", "empty-card");
     empty.append(
       el("strong", null, `未能直接解析本${unit}正文`),
@@ -1477,6 +1903,7 @@ function renderChapter(message, restoreScroll = true) {
     empty.append(row);
     wrap.append(empty);
   } else if (!hasBlocks && !hasParagraphs) {
+    cleanupPdfViewer();
     const empty = el("div", "empty-card");
     empty.append(el("p", "muted", `这一${unit}没有可显示的正文内容。`));
     const openWeb = el("button", null, "在浏览器中查看");
@@ -1484,6 +1911,7 @@ function renderChapter(message, restoreScroll = true) {
     empty.append(openWeb);
     wrap.append(empty);
   } else {
+    cleanupPdfViewer();
     const body = el("div", "chapter-body");
     renderChapterBlocks(body, message, state.findOpen ? state.findQuery : "");
     wrap.append(body);
@@ -2083,6 +2511,59 @@ function onMessage(raw) {
       }
       drainImageQueue();
       break;
+
+    case "pdf-chunk": {
+      if (isStale(message, "pdf")) return;
+      const bookId = message.bookId;
+      const total = Number(message.total) || 0;
+      const index = Number(message.index);
+      if (!bookId || total <= 0 || Number.isNaN(index) || index < 0 || index >= total) break;
+      let entry = pdfChunks.get(bookId);
+      if (!entry || entry.total !== total) {
+        entry = { total, received: 0, bytes: Number(message.bytes) || 0, parts: new Array(total) };
+        pdfChunks.set(bookId, entry);
+      }
+      if (entry.parts[index] == null) entry.received += 1;
+      entry.parts[index] = message.chunk || "";
+
+      const hostEl = document.getElementById("pdf-viewer-host");
+      if (hostEl && hostEl.dataset.pdfBookId === bookId) {
+        const statusEl = hostEl.querySelector(".pdf-status");
+        if (statusEl) {
+          const sizeStr = entry.bytes > 0 ? `，共 ${formatBytesMiB(entry.bytes)}` : "";
+          statusEl.textContent = `正在接收原始 PDF（${entry.received}/${entry.total} 分片${sizeStr}）…`;
+        }
+      }
+
+      if (entry.received >= entry.total) {
+        pdfChunks.delete(bookId);
+        let merged;
+        try {
+          merged = base64ChunksToBytes(entry.parts);
+        } catch (err) {
+          if (hostEl && hostEl.dataset.pdfBookId === bookId) {
+            renderPdfError(hostEl, bookId, `PDF 解码失败：${err?.message || err}`);
+          }
+          break;
+        }
+        cachePdfBytes(bookId, merged);
+        if (hostEl && hostEl.dataset.pdfBookId === bookId && state.activeTab === "reader") {
+          renderPdfBytes(hostEl, bookId, merged);
+        }
+      }
+      break;
+    }
+
+    case "pdf-error": {
+      if (isStale(message, "pdf")) return;
+      const bookId = message.bookId || state.bookId;
+      if (bookId) pdfChunks.delete(bookId);
+      const hostEl = document.getElementById("pdf-viewer-host");
+      if (hostEl && (!bookId || hostEl.dataset.pdfBookId === bookId)) {
+        renderPdfError(hostEl, bookId, message.message || "PDF 加载失败");
+      }
+      break;
+    }
 
     case "notes":
       if (isStale(message, "notes")) return;

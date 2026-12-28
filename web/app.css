@@ -1102,3 +1102,126 @@ body.indent .chapter-body p {
   flex: 1;
   padding: 8px 10px;
 }
+
+/* In-sidebar PDF.js canvas viewer */
+.pdf-viewer-host {
+  margin: 8px 0 16px;
+}
+
+.pdf-hint {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.pdf-viewer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pdf-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--line-border);
+  backdrop-filter: blur(6px);
+}
+
+.pdf-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.pdf-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pdf-toolbar button {
+  padding: 2px 7px;
+  font-size: 12px;
+  min-height: 24px;
+}
+
+.pdf-toolbar button.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pdf-page-indicator {
+  font-size: 11px;
+  color: var(--text-fg);
+  min-width: 44px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-zoom-reset {
+  min-width: 44px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  overflow-x: auto;
+  padding: 4px 2px 12px;
+}
+
+.pdf-page-slot {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: #ffffff;
+  border: 1px solid var(--line-border);
+  border-radius: 4px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.pdf-page-canvas {
+  display: block;
+}
+
+.pdf-pages.pdf-invert .pdf-page-slot {
+  background: #1b1d23;
+}
+
+.pdf-pages.pdf-invert .pdf-page-canvas {
+  filter: invert(0.88) hue-rotate(180deg);
+}
+
+.pdf-page-badge {
+  font-size: 12px;
+  color: #6b7280;
+  padding: 12px;
+  text-align: center;
+}
+
+.pdf-page-num {
+  position: absolute;
+  right: 6px;
+  bottom: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.9);
+  background: rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}

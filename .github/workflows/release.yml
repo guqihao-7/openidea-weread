@@ -27,6 +27,16 @@ jobs:
           targets: wasm32-wasip2
           components: clippy
 
+      - name: Setup Node.js and sync PDF.js web assets
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build web assets (pdfjs-dist)
+        run: |
+          npm ci
+          npm run build:web
+
       - name: Test, lint, and build WASM
         run: |
           cargo test

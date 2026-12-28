@@ -1,0 +1,11 @@
+{
+  "name": "openidea-weread-web",
+  "private": true,
+  "description": "Reproducible web asset sync for OpenIDEA WeChat Read plugin (pdfjs-dist canvas PDF renderer)",
+  "scripts": {
+    "build:web": "node scripts/sync-pdfjs.mjs"
+  },
+  "dependencies": {
+    "pdfjs-dist": "4.10.38"
+  }
+}
