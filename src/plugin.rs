@@ -22,13 +22,14 @@ use crate::client::{
     Session, USER_AGENT, absorb_cookies, anonymous_headers, auth_headers, book_info_url,
     book_progress_url, bookmark_list_urls, category_page_url, chapter_list_body, chapter_list_urls,
     chapter_markdown, chapter_shard_body, chapter_shard_url, chapter_thoughts_url, confirm_url,
-    extract_cookies, image_mime_type, is_mp_book, is_renewal_dead, is_weread_cookie_origin,
-    legacy_chapter_urls, login_info_url, login_uid_url, mp_articles_url, mp_chapters_url,
-    mp_content_url, mp_cover_url, notes_markdown, parse_book_info, parse_book_progress,
-    parse_category_books, parse_chapter_body, parse_chapter_thoughts, parse_chapters,
-    parse_image_url, parse_login_info, parse_login_uid, parse_mp_article_html, parse_mp_cover,
-    parse_mp_mobile_chapters, parse_mp_web_articles, parse_notes, parse_plain_chapter,
-    parse_search_results, parse_shelf, parse_user_name, reader_url, renewal_body,
+    extract_cookies, image_mime_type, is_imported_book, is_mp_book, is_renewal_dead,
+    is_weread_cookie_origin, legacy_chapter_urls, login_info_url, login_uid_url, mp_articles_url,
+    mp_chapters_url, mp_content_url, mp_cover_url, notes_markdown, parse_book_info,
+    parse_book_progress, parse_category_books, parse_chapter_body, parse_chapter_thoughts,
+    parse_chapters, parse_image_url, parse_login_info, parse_login_uid, parse_mp_article_html,
+    parse_mp_cover, parse_mp_mobile_chapters, parse_mp_web_articles, parse_notes,
+    parse_plain_chapter, parse_reader_page_chapters, parse_search_results, parse_shelf,
+    parse_user_name, reader_url, renewal_body,
     renewal_succeeded, renewal_url, report_progress_body, report_progress_url, review_list_urls,
     risk_control_error, search_books_url, shelf_add_body, shelf_add_url, shelf_urls, site_url,
     unauthorized, user_info_urls, valid_id, validate_external_article_url,
@@ -1002,6 +1003,42 @@ fn fetch_chapters_online(session: &mut Session, book_id: &str) -> Result<Vec<Cha
             }
             return Err(last_error);
         }
+
+        // Fallback: fetch the web reader SSR page (`window.__INITIAL_STATE__`) when
+        // chapterInfos returns empty — common for user-imported books (`CB_*`) and single articles.
+        if let Ok(page_url) = reader_url(book_id)
+            && let Ok((status, html, headers)) =
+                fetch_raw(&page_url, Some(session), None, READ_TIMEOUT_MS)
+        {
+            absorb_cookies(session, &headers);
+            let _ = save_session(session);
+            if let Some(msg) = risk_control_error(&html) {
+                return Err(msg.into());
+            }
+            if (200..300).contains(&status) {
+                let (ssr_chapters, ssr_format) = parse_reader_page_chapters(&html);
+                if let Some(fmt) = ssr_format {
+                    let _ = host::storage::set(&format!("{CACHE_FORMAT_PREFIX}{book_id}"), &fmt);
+                }
+                if !ssr_chapters.is_empty() {
+                    return Ok(ssr_chapters);
+                }
+            }
+        }
+
+        // Final fallback for single-document user-imported books (`CB_*`) that have no TOC at all.
+        if is_imported_book(book_id) {
+            return Ok(vec![Chapter {
+                uid: 1,
+                title: "正文".into(),
+                level: 1,
+                idx: 1,
+                review_id: None,
+                publish_time: None,
+                doc_url: None,
+            }]);
+        }
+
         return Err(last_error);
     }
 }
@@ -1748,6 +1785,15 @@ fn read_chapter_with(
             if !renewed && try_renew_session(session) {
                 renewed = true;
                 continue;
+            }
+        } else if is_imported_book(book_id) {
+            for probe_fmt in ["epub", "txt"] {
+                task.report(1, Some(4), Some("正在探测导入书正文格式…"));
+                if let Some(text) = fetch_sharded_chapter(session, book_id, uid, probe_fmt, &task) {
+                    let _ = host::storage::set(&format!("{CACHE_FORMAT_PREFIX}{book_id}"), probe_fmt);
+                    save_cached_chapter(book_id, uid, &text);
+                    return Ok((text, false));
+                }
             }
         }
 
@@ -3077,5 +3123,106 @@ mod tests {
             host::storage::get(SESSION_KEY).unwrap().is_some(),
             "session must remain intact when /web/user still succeeds"
         );
+    }
+
+    #[test]
+    fn cb_imported_book_falls_back_to_reader_state_and_single_chapter() {
+        let host = installed();
+        host::storage::set(
+            SESSION_KEY,
+            &json!({"vid":"7","skey":"secret-skey","name":"读者","cookies":{"wr_rt":"rt1"}})
+                .to_string(),
+        )
+        .unwrap();
+
+        let shard_bytes = make_shard_response("PHA+5L2g5aW977yM5oiR5piv546L5LqJPC9wPg==");
+        let raw_payload = String::from_utf8(shard_bytes).unwrap();
+        let full_body = &raw_payload[32..];
+        let cut1 = full_body.len() / 3;
+        let cut2 = (full_body.len() * 2) / 3;
+        let s0 = format!(
+            "{}{}",
+            md5_hex(&full_body.as_bytes()[..cut1]).to_ascii_uppercase(),
+            &full_body[..cut1]
+        );
+        let s1 = format!(
+            "{}{}",
+            md5_hex(&full_body.as_bytes()[cut1..cut2]).to_ascii_uppercase(),
+            &full_body[cut1..cut2]
+        );
+        let s3 = format!(
+            "{}{}",
+            md5_hex(&full_body.as_bytes()[cut2..]).to_ascii_uppercase(),
+            &full_body[cut2..]
+        );
+
+        let reader_with_toc = reader_url("CB_AF9BZjBZcDpx6Zt6YT").unwrap();
+        let reader_no_toc = reader_url("CB_SingleDocNoToc123").unwrap();
+
+        host.on_fetch(move |request| {
+            let body = if request.url.contains("chapterInfos") {
+                // Simulates WeChat Read returning an empty TOC for user-imported CB_* documents.
+                r#"{"data":[{"bookId":"CB_AF9BZjBZcDpx6Zt6YT","updated":[]}]}"#.to_string()
+            } else if request.url == reader_with_toc {
+                r#"<html><script>window.__INITIAL_STATE__={"reader":{"bookInfo":{"title":"00 | 开篇词","format":"epub"},"chapterInfos":[{"chapterUid":1,"title":"00 | 开篇词","chapterIdx":1,"level":1}]}};</script></html>"#.to_string()
+            } else if request.url == reader_no_toc {
+                r#"<html><body>no initial state</body></html>"#.to_string()
+            } else if request.url.contains("book/info") {
+                // Omit format on purpose to test SSR format caching and CB_* shard format probing.
+                r#"{"bookId":"CB_SingleDocNoToc123","title":"单篇导入"}"#.to_string()
+            } else if request.url.contains("/chapter/e_0") {
+                s0.clone()
+            } else if request.url.contains("/chapter/e_1") {
+                s1.clone()
+            } else if request.url.contains("/chapter/e_3") {
+                s3.clone()
+            } else if request.url.contains("getProgress") {
+                r#"{"book":{}}"#.to_string()
+            } else {
+                r#"{}"#.to_string()
+            };
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: body.into_bytes(),
+            })
+        });
+
+        let mut plugin = Weread;
+
+        // 1) CB_* book with empty chapterInfos recovers TOC + format from /web/reader SSR page.
+        let b1 = message(
+            &mut plugin,
+            &host,
+            json!({"type": "book", "bookId": "CB_AF9BZjBZcDpx6Zt6YT"}),
+        );
+        assert_eq!(b1["type"], "book", "{b1}");
+        assert_eq!(b1["chapters"].as_array().unwrap().len(), 1);
+        assert_eq!(b1["chapters"][0]["title"], "00 | 开篇词");
+        let c1 = message(
+            &mut plugin,
+            &host,
+            json!({"type": "chapter", "bookId": "CB_AF9BZjBZcDpx6Zt6YT", "chapterUid": 1}),
+        );
+        assert_eq!(c1["type"], "chapter", "{c1}");
+        assert_eq!(c1["paragraphs"][0], "你好，我是王争");
+
+        // 2) CB_* book with neither chapterInfos nor SSR TOC synthesizes single chapter uid=1
+        //    and probes epub shards even when book/info omits format.
+        let b2 = message(
+            &mut plugin,
+            &host,
+            json!({"type": "book", "bookId": "CB_SingleDocNoToc123"}),
+        );
+        assert_eq!(b2["type"], "book", "{b2}");
+        assert_eq!(b2["chapters"].as_array().unwrap().len(), 1);
+        assert_eq!(b2["chapters"][0]["title"], "正文");
+        let c2 = message(
+            &mut plugin,
+            &host,
+            json!({"type": "chapter", "bookId": "CB_SingleDocNoToc123", "chapterUid": 1}),
+        );
+        assert_eq!(c2["type"], "chapter", "{c2}");
+        assert_eq!(c2["paragraphs"][0], "你好，我是王争");
     }
 }

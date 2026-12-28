@@ -472,9 +472,10 @@ pub fn shelf_add_body(book_id: &str) -> Result<String, String> {
     Ok(json!({"bookIds": [book_id]}).to_string())
 }
 
-pub fn chapter_list_urls() -> [&'static str; 2] {
+pub fn chapter_list_urls() -> [&'static str; 3] {
     [
         "https://weread.qq.com/web/book/chapterInfos",
+        "https://weread.qq.com/web/book/publicchapterInfos",
         "https://i.weread.qq.com/book/chapterInfos",
     ]
 }
@@ -671,6 +672,11 @@ pub fn report_progress_body(
 /// Returns true when `book_id` represents a WeChat Official Account (`MP_WXS_*`).
 pub fn is_mp_book(book_id: &str) -> bool {
     book_id.starts_with("MP_WXS_")
+}
+
+/// Returns true when `book_id` represents a user-imported book or document (`CB_*`).
+pub fn is_imported_book(book_id: &str) -> bool {
+    book_id.starts_with("CB_")
 }
 
 pub fn mp_cover_url(book_id: &str) -> Result<String, String> {
@@ -1087,15 +1093,62 @@ pub fn parse_shelf(body: &str) -> Result<ShelfData, String> {
     })
 }
 
+fn u32_field(item: &Value, keys: &[&str]) -> Option<u32> {
+    for key in keys {
+        let Some(val) = item.get(*key) else {
+            continue;
+        };
+        if let Some(n) = val.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            return Some(n);
+        }
+        if let Some(s) = val.as_str()
+            && let Ok(n) = s.trim().parse::<u32>()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn parse_chapter_array(list: &[Value]) -> Vec<Chapter> {
+    let mut chapters = Vec::new();
+    for (position, item) in list.iter().enumerate() {
+        let Some(uid) = u32_field(item, &["chapterUid", "uid"]) else {
+            continue;
+        };
+        if uid == 0 {
+            continue;
+        }
+        let title =
+            text_field(item, &["title", "chapterTitle"]).unwrap_or_else(|| format!("第 {uid} 章"));
+        let level = u32_field(item, &["level"]).unwrap_or(1).clamp(1, 6);
+        let idx = u32_field(item, &["chapterIdx", "idx"]).unwrap_or((position + 1) as u32);
+        chapters.push(Chapter {
+            uid,
+            title,
+            level,
+            idx,
+            review_id: None,
+            publish_time: None,
+            doc_url: None,
+        });
+    }
+    chapters
+}
+
 pub fn parse_chapters(body: &str) -> Result<Vec<Chapter>, String> {
     let value: Value = serde_json::from_str(body).map_err(|_| "目录不是 JSON".to_string())?;
     let list = value
         .pointer("/data/0/updated")
         .or_else(|| value.pointer("/data/0/chapters"))
+        .or_else(|| value.pointer("/data/0/chapterInfos"))
         .or_else(|| value.get("updated"))
         .or_else(|| value.get("chapters"))
+        .or_else(|| value.get("chapterInfos"))
         .or_else(|| value.pointer("/data/updated"))
         .or_else(|| value.pointer("/data/chapters"))
+        .or_else(|| value.pointer("/data/chapterInfos"))
+        .or_else(|| value.pointer("/reader/chapterInfos"))
         .and_then(Value::as_array);
     let Some(list) = list else {
         if let Some(code) = value
@@ -1109,43 +1162,77 @@ pub fn parse_chapters(body: &str) -> Result<Vec<Chapter>, String> {
         return Ok(Vec::new());
     };
 
-    let mut chapters = Vec::new();
-    for (position, item) in list.iter().enumerate() {
-        let Some(uid) = item
-            .get("chapterUid")
-            .or_else(|| item.get("uid"))
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-        else {
-            continue;
-        };
-        if uid == 0 {
-            continue;
+    Ok(parse_chapter_array(list))
+}
+
+/// Fallback parser for `https://weread.qq.com/web/reader/<hash>` SSR HTML.
+///
+/// User-imported books (`CB_*`) and single-article uploads may return an empty
+/// `/web/book/chapterInfos` list while still embedding `reader.chapterInfos` or
+/// `reader.currentChapter` (plus `reader.bookInfo.format`) inside
+/// `window.__INITIAL_STATE__`.
+pub fn parse_reader_page_chapters(html: &str) -> (Vec<Chapter>, Option<String>) {
+    let Some(json_str) = extract_initial_state_json(html) else {
+        return (Vec::new(), None);
+    };
+    let Ok(state) = serde_json::from_str::<Value>(json_str) else {
+        return (Vec::new(), None);
+    };
+
+    let format = state
+        .pointer("/reader/bookInfo/format")
+        .or_else(|| state.pointer("/book/bookInfo/format"))
+        .or_else(|| state.pointer("/bookInfo/format"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "epub" | "pdf" | "txt"));
+
+    for ptr in [
+        "/reader/chapterInfos",
+        "/reader/chapters",
+        "/chapterInfos",
+        "/book/chapterInfos",
+    ] {
+        if let Some(list) = state.pointer(ptr).and_then(Value::as_array) {
+            let chapters = parse_chapter_array(list);
+            if !chapters.is_empty() {
+                return (chapters, format);
+            }
         }
-        let title =
-            text_field(item, &["title", "chapterTitle"]).unwrap_or_else(|| format!("第 {uid} 章"));
-        let level = item
-            .get("level")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(1)
-            .clamp(1, 6);
-        let idx = item
-            .get("chapterIdx")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or((position + 1) as u32);
-        chapters.push(Chapter {
-            uid,
-            title,
-            level,
-            idx,
-            review_id: None,
-            publish_time: None,
-            doc_url: None,
-        });
     }
-    Ok(chapters)
+
+    // Single-chapter fallback from reader.currentChapter / reader.chapterInfo.
+    for ptr in ["/reader/currentChapter", "/reader/chapterInfo"] {
+        if let Some(item) = state.pointer(ptr)
+            && let Some(uid) = u32_field(item, &["chapterUid", "uid"])
+            && uid > 0
+        {
+            let title = text_field(item, &["title", "chapterTitle"])
+                .or_else(|| {
+                    state
+                        .pointer("/reader/bookInfo/title")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "正文".to_string());
+            let idx = u32_field(item, &["chapterIdx", "idx"]).unwrap_or(1);
+            return (
+                vec![Chapter {
+                    uid,
+                    title,
+                    level: 1,
+                    idx,
+                    review_id: None,
+                    publish_time: None,
+                    doc_url: None,
+                }],
+                format,
+            );
+        }
+    }
+
+    (Vec::new(), format)
 }
 
 #[derive(Default)]
@@ -3257,5 +3344,34 @@ mod tests {
         let img_cookie = session.image_cookie_header();
         assert!(img_cookie.contains("wr_skey=dummy-skey"));
         assert!(!img_cookie.contains("wr_rt="));
+    }
+
+    #[test]
+    fn parse_chapters_and_reader_state_support_cb_imported_books() {
+        assert!(is_imported_book("CB_AF9BZjBZcDpx6Zt6YT"));
+        assert!(!is_imported_book("822995"));
+
+        // String chapterUid and chapterInfos envelope
+        let str_uid_json = r#"{"data":[{"chapterInfos":[{"chapterUid":"3","title":"00 | 开篇词","level":"1","chapterIdx":"1"}]}]}"#;
+        let chapters = parse_chapters(str_uid_json).unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].uid, 3);
+        assert_eq!(chapters[0].title, "00 | 开篇词");
+
+        // /web/reader SSR __INITIAL_STATE__ with reader.chapterInfos and bookInfo.format
+        let ssr_list = r#"<html><script>window.__INITIAL_STATE__={"reader":{"bookInfo":{"title":"开篇词","format":"epub"},"chapterInfos":[{"chapterUid":1,"title":"00 | 开篇词","chapterIdx":1,"level":1}]}};(function(){})();</script></html>"#;
+        let (chs, fmt) = parse_reader_page_chapters(ssr_list);
+        assert_eq!(fmt.as_deref(), Some("epub"));
+        assert_eq!(chs.len(), 1);
+        assert_eq!(chs[0].uid, 1);
+        assert_eq!(chs[0].title, "00 | 开篇词");
+
+        // /web/reader SSR __INITIAL_STATE__ with empty chapterInfos but currentChapter
+        let ssr_single = r#"<html><script>window.__INITIAL_STATE__={"reader":{"bookInfo":{"title":"单篇导入","format":"txt"},"chapterInfos":[],"currentChapter":{"chapterUid":"2"}}};</script></html>"#;
+        let (chs2, fmt2) = parse_reader_page_chapters(ssr_single);
+        assert_eq!(fmt2.as_deref(), Some("txt"));
+        assert_eq!(chs2.len(), 1);
+        assert_eq!(chs2[0].uid, 2);
+        assert_eq!(chs2[0].title, "单篇导入");
     }
 }

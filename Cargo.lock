@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-weread"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "openidea-plugin",
  "qrcode",

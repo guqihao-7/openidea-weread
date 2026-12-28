@@ -1,11 +1,11 @@
 id = "guqihao.weread"
 name = "微信读书"
-version = "0.4.2"
+version = "0.4.3"
 description = "在 OpenIDEA 侧边栏阅读微信读书：书架封面与书籍/公众号筛选、书城榜单搜书、公众号分页历史文章、章节正文/代码块/插图/行内注释、书友想法、云端进度双向同步与本地预缓存。"
 authors = ["guqihao-7"]
 homepage = "https://github.com/guqihao-7/openidea-weread"
 license = "MIT"
-change-notes = "0.4.2 — 安全加固：统一使用 url::Url 单次解析图片与外链地址，拒绝含反斜杠（\\）或 userinfo（@）的 URL，请求与 Cookie 判断复用同一规范化 URL，并将图片 Cookie 严格限定在窄 HTTPS 源白名单（且不携带 wr_rt）。"
+change-notes = "0.4.3 — 兼容个人导入书（CB_*）与单篇导入文章：支持字符串型 chapterUid，目录接口为空时自动兜底解析 /web/reader 页面 __INITIAL_STATE__ 与单章正文，并自动探测 epub/txt 分片格式。"
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.19"
