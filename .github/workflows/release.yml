@@ -1,0 +1,95 @@
+name: Release Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust and wasm32-wasip2
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+          components: clippy
+
+      - name: Test, lint, and build WASM
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release --target wasm32-wasip2
+          mkdir -p dist
+          cp target/wasm32-wasip2/release/openidea_weread.wasm dist/plugin.wasm
+
+      - name: Download openidea-plugin CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release download --repo l0ng-ai/openidea -p openidea-plugin-linux-x86_64.gz --clobber
+          gunzip -f openidea-plugin-linux-x86_64.gz
+          chmod +x openidea-plugin-linux-x86_64
+
+      - name: Pack and sign .oiplugin
+        env:
+          OPENIDEA_SIGNING_KEY: ${{ secrets.OPENIDEA_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          CLI="$RUNNER_TEMP/openidea-plugin-linux-x86_64"
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' plugin.toml | head -n1)"
+          PKG="$RUNNER_TEMP/guqihao.weread-${VERSION}.oiplugin"
+          KEY="$RUNNER_TEMP/guqihao.key"
+          printf '%s' "$OPENIDEA_SIGNING_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          "$CLI" check .
+          "$CLI" pack . --key "$KEY" --publisher guqihao --out "$PKG"
+          rm -f "$KEY"
+          "$CLI" check "$PKG"
+          SHA="$(sha256sum "$PKG" | awk '{print $1}')"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "PKG=$PKG" >> "$GITHUB_ENV"
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+          echo "SHA-256: $SHA"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          NOTES="$(printf '%s\n' \
+            "微信读书 OpenIDEA 侧边栏阅读插件 ${TAG}：" \
+            "" \
+            "- 支持微信扫码登录（含验证码）与 Cookie 导入自动续期" \
+            "- 书架封面懒加载、书籍/公众号筛选、云端分组与阅读状态排序" \
+            "- 书城分类榜单浏览、全库搜书与一键加入书架" \
+            "- 章节正文解码、代码块/分割线/列表排版、高清插图放大与行内注释展开" \
+            "- 微信公众号分页历史文章阅读与原文链接直达" \
+            "- 零闪烁目录/笔记/章内搜索抽屉、云端阅读进度同步与一键导出 Markdown 到编辑器" \
+            "" \
+            "**SHA-256 (\`guqihao.weread-${VERSION}.oiplugin\`):** \`${SHA}\`")"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$PKG" --clobber
+            gh release edit "$TAG" --title "${TAG} — 微信读书 for OpenIDEA" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$PKG" --title "${TAG} — 微信读书 for OpenIDEA" --notes "$NOTES"
+          fi
+          {
+            echo "### Published \`guqihao.weread-${VERSION}.oiplugin\`"
+            echo "- Tag: \`$TAG\`"
+            echo "- SHA-256: \`$SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
