@@ -9,10 +9,10 @@
   --accent: var(--openidea-focus-ring, #1b88ee);
   --read-size: 18px;
   --read-lh: 1.9;
-  --read-font: "Source Han Serif SC", "Songti SC", "Noto Serif CJK SC", Georgia, serif;
+  --read-font: Georgia, "Times New Roman", "Source Han Serif SC", "Songti SC", "Noto Serif CJK SC", serif;
   color: var(--text-fg);
   background: var(--surface-bg);
-  font-family: var(--openidea-font-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif);
+  font-family: var(--openidea-font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", sans-serif);
   font-size: var(--openidea-font-size, 14px);
 }
 
@@ -33,7 +33,7 @@ body {
 }
 
 body[data-font="sans"] {
-  --read-font: var(--openidea-font-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif);
+  --read-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", sans-serif;
 }
 
 /* Themes */
@@ -804,7 +804,7 @@ mark.hit.current {
   font-size: var(--read-size);
   line-height: var(--read-lh);
   margin: 0 0 0.85em;
-  text-align: justify;
+  text-align: left;
   word-break: break-word;
 }
 

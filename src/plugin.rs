@@ -1151,8 +1151,8 @@ fn chapter(request: &Value) -> Result<Value, String> {
     let cached_fmt = host::storage::get(&format!("{CACHE_FORMAT_PREFIX}{book_id}"))
         .ok()
         .flatten();
-    let pdf_available = text.encrypted
-        && (is_imported_book(book_id) || cached_fmt.as_deref() == Some("pdf"));
+    let can_view_pdf = is_imported_book(book_id) || cached_fmt.as_deref() == Some("pdf");
+    let pdf_available = text.encrypted && can_view_pdf;
 
     let scroll_ratio = load_scroll_ratio(book_id, uid);
     Ok(json!({
@@ -1164,6 +1164,7 @@ fn chapter(request: &Value) -> Result<Value, String> {
         "blocks": text.blocks,
         "encrypted": text.encrypted,
         "pdfAvailable": pdf_available,
+        "canViewPdf": can_view_pdf,
         "truncated": text.truncated,
         "fromCache": from_cache,
         "scrollRatio": scroll_ratio,

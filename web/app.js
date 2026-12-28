@@ -89,6 +89,7 @@ const state = {
   findQuery: "",
   findHits: [],
   findIndex: -1,
+  pdfModeBookId: "",
 };
 
 let pollGeneration = 0;
@@ -1841,7 +1842,25 @@ function renderChapter(message, restoreScroll = true) {
     el("span", "muted", words > 0 ? `约 ${words.toLocaleString()} 字 · 约 ${mins} 分钟` : "")
   );
 
+  const wantPdfView = Boolean(
+    (message.encrypted && message.pdfAvailable) ||
+      (message.canViewPdf && state.pdfModeBookId === state.bookId)
+  );
+
   const pills = el("div", "row-actions");
+  if (message.canViewPdf && !message.encrypted) {
+    const pdfToggle = el(
+      "button",
+      wantPdfView ? "active-chip" : null,
+      wantPdfView ? "切回重排文字" : "查看原版 PDF"
+    );
+    pdfToggle.title = "在微信读书重排文字版与原版 PDF（Canvas 渲染）之间切换";
+    pdfToggle.addEventListener("click", () => {
+      state.pdfModeBookId = wantPdfView ? "" : state.bookId;
+      renderChapter(message, false);
+    });
+    pills.append(pdfToggle);
+  }
   if (state.isMp && chapter.docUrl) {
     const origBtn = el("button", null, "原文");
     origBtn.title = "在系统浏览器中打开微信公众号原文";
@@ -1877,7 +1896,7 @@ function renderChapter(message, restoreScroll = true) {
   const hasBlocks = Array.isArray(message.blocks) && message.blocks.length > 0;
   const hasParagraphs = Array.isArray(message.paragraphs) && message.paragraphs.length > 0;
 
-  if (message.encrypted && message.pdfAvailable) {
+  if (wantPdfView) {
     cleanupPdfViewer();
     const pdfHost = el("div", "pdf-viewer-host");
     pdfHost.id = "pdf-viewer-host";

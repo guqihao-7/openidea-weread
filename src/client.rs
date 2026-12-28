@@ -2466,6 +2466,32 @@ fn split_plain(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn fold_html_newlines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' || ch == '\n' {
+            // Skip consecutive newlines and HTML indentation spaces/tabs after a source line break.
+            while matches!(chars.peek(), Some('\r' | '\n' | ' ' | '\t')) {
+                chars.next();
+            }
+            let prev = out.chars().next_back();
+            let next = chars.peek().copied();
+            if let (Some(p), Some(n)) = (prev, next)
+                && !p.is_whitespace()
+                && !n.is_whitespace()
+                && p.is_ascii_alphanumeric()
+                && n.is_ascii_alphanumeric()
+            {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
 fn flush_paragraph(
     blocks: &mut Vec<ChapterBlock>,
     parts: &mut Vec<InlinePart>,
@@ -2473,8 +2499,9 @@ fn flush_paragraph(
     kind: &str,
 ) {
     if parts.is_empty() {
-        for line in split_plain(buf) {
-            blocks.push(ChapterBlock::plain(kind, line));
+        let folded = fold_html_newlines(buf);
+        if !folded.is_empty() {
+            blocks.push(ChapterBlock::plain(kind, folded));
         }
         buf.clear();
         return;
@@ -2817,16 +2844,12 @@ fn html_to_blocks(html: &str) -> Vec<ChapterBlock> {
                     });
                 }
             } else if tag_lower.starts_with("<br") {
-                if current_parts.is_empty() {
-                    current_buf.push('\n');
-                } else {
-                    flush_paragraph(
-                        &mut blocks,
-                        &mut current_parts,
-                        &mut current_buf,
-                        current_kind,
-                    );
-                }
+                flush_paragraph(
+                    &mut blocks,
+                    &mut current_parts,
+                    &mut current_buf,
+                    current_kind,
+                );
             } else if tag_lower.starts_with("<p")
                 || tag_lower.starts_with("</p")
                 || tag_lower.starts_with("<div")
@@ -3452,5 +3475,17 @@ mod tests {
         assert!(is_pdf_bytes(b"%PDF-1.7\n..."));
         assert!(is_pdf_bytes(b"\xef\xbb\xbf%PDF-1.4\n"));
         assert!(!is_pdf_bytes(b"<html>not a pdf</html>"));
+    }
+
+    #[test]
+    fn html_source_newlines_fold_within_paragraph() {
+        let html = "<p>亦叫作一个“容器”，但 AWT\n  在不同的场合应用了这个术语。</p><p>Hello\n  world</p>";
+        let parsed = parse_chapter_body(html).unwrap();
+        assert_eq!(parsed.paragraphs.len(), 2, "{:?}", parsed.paragraphs);
+        assert_eq!(
+            parsed.paragraphs[0],
+            "亦叫作一个“容器”，但 AWT在不同的场合应用了这个术语。"
+        );
+        assert_eq!(parsed.paragraphs[1], "Hello world");
     }
 }
